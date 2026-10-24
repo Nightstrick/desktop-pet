@@ -12,8 +12,17 @@ __pycache__/
 .idea/
 
 # ⭐ 素材不进仓库（体积大）
+# ⚠️ .gitignore 不支持行尾注释，注释必须单独成行
 assets/sprites/*.png
 assets/sounds/
+
+# 素材流水线的中间产物（体积大，不进仓库）
+assets/raw/
+assets/frames/
+
+# 唯一的例外：素材清单必须进仓库（代码只认它，不认文件名）
+!assets/animations.json
+
 !assets/.gitkeep
 
 # 日志与临时文件
