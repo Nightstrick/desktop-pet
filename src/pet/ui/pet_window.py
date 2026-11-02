@@ -8,6 +8,7 @@ from pet.paths import SPRITES
 class PetWindow(QWidget):
     def __init__(self,frames_dir: str | Path | None = None, fps: int = 12):
         super().__init__()
+        self._drag_offset = None
         self.setWindowTitle("桌宠")
         self.resize(256,256)
         self.setWindowFlags(
@@ -26,7 +27,7 @@ class PetWindow(QWidget):
                     self.frames.append(pm)   #不为空把folder里的png放进帧列表
 
         if self.frames:
-            self.resize(self.frames[0].size())
+            self.resize(self.frames[0].size()) #size返回图片长宽高
         else:
             self.resize(200, 200)            # 没素材就退回占位圆
 
@@ -54,3 +55,45 @@ class PetWindow(QWidget):
             painter.setBrush(QColor(255, 255, 255))
             painter.drawEllipse(80, 100, 28, 28)   #画椭圆
             painter.drawEllipse(148, 100, 28, 28)
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            # 记录"鼠标点"相对"窗口左上角"的偏移，桌宠跟着画布动，而move是让画布左上角移动到鼠标位置，所以要记录图片到画布左上角的距离
+            self._drag_offset = (
+                event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            )
+            self._press_pos = event.globalPosition().toPoint()   # 记住按下位置
+            self._dragged = False                                 # 先假设没拖
+            event.accept()  #传数据
+
+    def mouseMoveEvent(self, event):
+        if self._drag_offset is not None and (event.buttons() & Qt.LeftButton):
+            now = event.globalPosition().toPoint()
+            if (now - self._press_pos).manhattanLength() >= QApplication.startDragDistance():
+                self._dragged = True
+            self.move(now - self._drag_offset)
+            event.accept()
+
+    def mouseReleaseEvent(self, event):
+        is_click = (self._drag_offset is not None
+                    and event.button() == Qt.LeftButton
+                    and not self._dragged)
+        self._drag_offset = None
+        if is_click:
+            self.load_animation(SPRITES / "happy")      #切换情绪  
+            QTimer.singleShot(
+                1000,                                   # 1000ms 后执行
+                lambda: self.load_animation(SPRITES / "idle")
+            )
+        event.accept()
+    def load_animation(self, folder: str):
+        """切换当前播放的动画"""
+        frames = []
+        for p in sorted(Path(folder).glob("*.png")):
+            pm = QPixmap(str(p))
+            if not pm.isNull():
+                frames.append(pm)
+        if frames:
+            self.frames = frames
+            self._idx = 0
+            self.resize(frames[0].size())
+            self.update()

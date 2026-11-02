@@ -3,11 +3,11 @@ from pathlib import Path
 from PIL import Image, ImageDraw
 import math
 
-OUT = Path(__file__).parent.parent / "assets" / "sprites" / "idle"#向上两级后找文件夹
+OUT = Path(__file__).parent.parent / "assets" / "sprites" / "happy"#向上两级后找文件夹
 OUT.mkdir(parents=True, exist_ok=True)  #按路径创建文件夹
 
 SIZE = 200
-N = 12                      # 12 帧
+N = 8                      
 
 
 def make_frame(i: int) -> Image.Image:
@@ -16,8 +16,8 @@ def make_frame(i: int) -> Image.Image:
 
     phase = i / N * 2 * math.pi
     dy = int(math.sin(phase) * 8)                          # 上下浮动 ±8px
-    color = (255, int(140 + 60 * math.sin(phase)), 0, 230)
-
+ #   color = (255, int(140 + 60 * math.sin(phase)), 0, 230)
+    color = (int(80 + 80 * abs(math.sin(phase))), 220, 80, 230) 
     pad = 20
     d.ellipse((pad, pad + dy, SIZE - pad, SIZE - pad + dy), fill=color)#画椭圆
 
