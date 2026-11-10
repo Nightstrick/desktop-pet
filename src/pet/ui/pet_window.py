@@ -1,3 +1,4 @@
+from pet.core.event_bus import bus, EVENT_CLICKED
 from PySide6.QtCore import Qt
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QColor, QPainter, QPixmap
@@ -78,12 +79,14 @@ class PetWindow(QWidget):
                     and event.button() == Qt.LeftButton
                     and not self._dragged)
         self._drag_offset = None
+        # if is_click:
+        #     self.load_animation(SPRITES / "happy")      #切换情绪  
+        #     QTimer.singleShot(
+        #         1000,                                   # 1000ms 后执行
+        #         lambda: self.load_animation(SPRITES / "idle")
+        #     )
         if is_click:
-            self.load_animation(SPRITES / "happy")      #切换情绪  
-            QTimer.singleShot(
-                1000,                                   # 1000ms 后执行
-                lambda: self.load_animation(SPRITES / "idle")
-            )
+            bus.emit(EVENT_CLICKED)      # ← 只广播"我被点了"，不管后面怎么处理
         event.accept()
     def load_animation(self, folder: str):
         """切换当前播放的动画"""
