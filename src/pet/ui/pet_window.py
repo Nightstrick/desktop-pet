@@ -3,7 +3,11 @@ from PySide6.QtCore import Qt
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QColor, QPainter, QPixmap
 from pathlib import Path
-from PySide6.QtWidgets import QApplication, QWidget
+from PySide6.QtWidgets import QApplication, QMenu, QWidget  # QApplication 必须保留（startDragDistance 要用！），新增 QMenu
+from pet.core.event_bus import (
+    bus, EVENT_CLICKED,
+    EVENT_TOGGLE_VISIBLE, EVENT_REQUEST_QUIT,
+)
 from pet.paths import SPRITES
 
 class PetWindow(QWidget):
@@ -100,3 +104,24 @@ class PetWindow(QWidget):
             self._idx = 0
             self.resize(frames[0].size())
             self.update()
+            
+    def contextMenuEvent(self, event):
+        """右键菜单"""
+
+        menu = QMenu(self)
+        act_toggle = menu.addAction("显示 / 隐藏")
+        act_toggle.triggered.connect(
+            lambda: bus.emit(EVENT_TOGGLE_VISIBLE))
+        menu.addSeparator()
+        act_quit = menu.addAction("退出")
+        act_quit.triggered.connect(
+            lambda: bus.emit(EVENT_REQUEST_QUIT))
+
+        menu.exec(event.globalPos())
+        event.accept()
+
+    def mouseDoubleClickEvent(self, event):
+        """双击 = 显示/隐藏"""
+        if event.button() == Qt.LeftButton:
+            bus.emit(EVENT_TOGGLE_VISIBLE)
+            event.accept()

@@ -37,4 +37,6 @@ EVENT_STATE_CHANGED = "pet.state_changed"
 EVENT_CLICKED = "pet.clicked"
 EVENT_DRAGGED = "pet.dragged"
 EVENT_TIMER_DONE = "timer.finished"
+EVENT_TOGGLE_VISIBLE = "app.toggle_visible"
+EVENT_REQUEST_QUIT = "app.quit_requested"
 

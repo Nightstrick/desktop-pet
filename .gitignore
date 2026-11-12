@@ -33,3 +33,6 @@ logs/
 # 打包产物
 build/
 dist/
+
+# 本地生成的配置
+pet_config --short
