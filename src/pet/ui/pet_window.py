@@ -23,7 +23,7 @@ class PetWindow(QWidget):
         self.setAttribute(
             Qt.WidgetAttribute.WA_TranslucentBackground   # 真 alpha 透明
         )
-        folder = Path(frames_dir) if frames_dir else SPRITES / "idle"   # ⭐ 用 paths，不写相对路径
+        folder = Path(frames_dir) if frames_dir else SPRITES / "idle"   # 用 paths，不写相对路径
         self.frames: list[QPixmap] = []      #这里冒号后是类型注释
         if folder.exists():
             for p in sorted(folder.glob("*.png")):

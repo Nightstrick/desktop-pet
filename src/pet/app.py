@@ -6,12 +6,12 @@ from pet.core.event_bus import (
     bus, EVENT_CLICKED, EVENT_STATE_CHANGED,
     EVENT_TOGGLE_VISIBLE, EVENT_REQUEST_QUIT,
 )
+import pet.skills.builtin
 from pet.core.logging import log, setup_logging
 from pet.core.state_machine import StateMachine, PetState
 from pet.paths import SPRITES,CONFIG
 from pet.ui.pet_window import PetWindow
 from pet.ui.tray import Tray
-
 
 class PetApp:
     def __init__(self):
