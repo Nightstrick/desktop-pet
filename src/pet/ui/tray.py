@@ -62,5 +62,18 @@ class Tray:
         self.icon.show()
         return True
 
+    def notify(self, title: str, message: str, ms: int = 5000):
+        """在 Windows 屏幕右下角弹出一条系统自带的提醒通知。"""
+        try:
+            from PySide6.QtWidgets import QSystemTrayIcon
+            self.icon.showMessage(
+                title,
+                message,
+                QSystemTrayIcon.MessageIcon.Information,
+                ms,
+            )
+        except Exception as exc:
+            log_swallowed("tray.notify_toast", exc)
+
     def hide(self):
         self.icon.hide()

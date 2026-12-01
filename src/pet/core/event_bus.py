@@ -36,7 +36,10 @@ bus = EventBus()
 EVENT_STATE_CHANGED = "pet.state_changed"
 EVENT_CLICKED = "pet.clicked"
 EVENT_DRAGGED = "pet.dragged"
-EVENT_TIMER_DONE = "timer.finished"
 EVENT_TOGGLE_VISIBLE = "app.toggle_visible"
 EVENT_REQUEST_QUIT = "app.quit_requested"
+EVENT_TIMER_TICK = "timer.tick"               # 每秒钟报一次时：附带参数 left=还剩几秒, total=总秒数
+EVENT_TIMER_DONE = "timer.finished"           # 倒计时结束提醒：附带参数 seconds=总秒数
+EVENT_SKILL_RESULT = "skill.result"           # 技能执行结果广播：附带参数 text=要弹出的文字
+EVENT_CONFIRM_REQUEST = "skill.confirm_req"   # 遇到危险操作时，发事件请求用户确认
 
