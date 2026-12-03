@@ -17,20 +17,27 @@ def make_icon(size=64):
     return QIcon(pm)
 
 class Tray:
-    def __init__(self, parent_window, on_toggle_visible=None, on_quit=None):
+    def __init__(self, parent_window, on_toggle_visible=None, on_quit=None,on_chat=None):
         self._on_toggle = on_toggle_visible
         self._on_quit = on_quit
+        self._on_chat = on_chat  # ← 新增对话回调参数
 
         self.icon = QSystemTrayIcon(make_icon(), parent_window)
         self.icon.setToolTip("桌宠")
 
         menu = QMenu(parent_window)
-        act_show = QAction("显示 / 隐藏", parent_window) #菜单里的行为
-        act_show.triggered.connect(self._toggle) #被按时触发函数 
+        act_show = QAction("显示 / 隐藏", parent_window)
+        act_show.triggered.connect(self._toggle)
+
+        act_chat = QAction("💬 和桌宠说话", parent_window)  # ← 新增
+        act_chat.triggered.connect(self._chat)
+
         act_quit = QAction("退出", parent_window)
         act_quit.triggered.connect(self._quit)
+
         menu.addAction(act_show)
-        menu.addSeparator()  #加分割线
+        menu.addAction(act_chat)  # ← 加入菜单项
+        menu.addSeparator() #加分割线
         menu.addAction(act_quit)
         self.menu = menu
         self.icon.setContextMenu(menu)  #菜单绑定托盘
@@ -60,7 +67,14 @@ class Tray:
             log.warning("系统托盘不可用，跳过")
             return False
         self.icon.show()
-        return True
+        return True 
+    
+    def _chat(self):
+        try:
+            if callable(self._on_chat):
+                self._on_chat()
+        except Exception as exc:
+            log_swallowed("tray.trigger_chat", exc)
 
     def notify(self, title: str, message: str, ms: int = 5000):
         """在 Windows 屏幕右下角弹出一条系统自带的提醒通知。"""

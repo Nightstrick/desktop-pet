@@ -16,6 +16,9 @@ from pet.ui.bubble import Bubble, ConfirmBubble
 from pet.skills.base import execute as run_skill
 from pet.ui.pet_window import PetWindow
 from pet.ui.tray import Tray
+from pet.ui.chat_input import ChatInputDialog
+from pet.agent.agent import Agent                         # ← 新增 Agent 大脑
+from pet.agent.llm import OllamaLLM                       # ← 新增本地 Ollama 客户端
 
 class PetApp:
     def __init__(self):
@@ -41,14 +44,21 @@ class PetApp:
             "config": self.config,
         }
 
-        # 5. 右下角系统托盘图标
+        # 5. 装上 Agent 大脑
+        self.llm = OllamaLLM()
+        if not self.llm.is_available():
+            log.warning("检测到本地 Ollama 暂未就绪，Agent 将自动改用 L0 关键词规则兜底")
+        self.agent = Agent(llm=self.llm, ctx=self.skill_ctx)
+
+        # 6. 右下角系统托盘图标
         self.tray = Tray(
             self.window,
             on_toggle_visible=self.toggle_window,
             on_quit=self.quit,
+            on_chat=self.open_chat_dialog,  # ← 接入点菜单后的弹窗动作
         )
 
-        # 6. 接好各个事件频道的电线，恢复上次关闭时的窗口位置
+        # 7. 接好各个事件频道的电线，恢复上次关闭时的窗口位置
         self._wire_events()
         self._restore_position()
 
@@ -158,6 +168,20 @@ class PetApp:
         self.show_bubble(f"⏰ 叮叮当！你的 {time_text} 倒计时结束啦！", ms=6000)
         # 2. Windows 右下角弹系统通知
         self.tray.notify("桌宠闹钟提醒", f"主人，你预定的 {time_text} 倒计时已经到点咯！")
+
+    def open_chat_dialog(self):
+        """弹出简洁输入条，把你输入的话交给 Agent 处理并回气泡。"""
+        user_msg = ChatInputDialog.get_message(self.window)
+        if not user_msg:
+            return
+        # 1. 先弹"正在思考"提示（因为本地大模型第一次加载可能要几秒，免得用户以为卡死了）
+        self.show_bubble("大脑正在飞速运转中…💭", ms=8000)
+
+        # 2. 交给 Agent 大脑思考并执行对应技能
+        reply = self.agent.handle(user_msg)
+
+        # 3. 拿到最终结果后，立刻用回答把气泡替换掉
+        self.show_bubble(reply, ms=4500)
 
     # ---- 生命周期 ----
     def start(self):
