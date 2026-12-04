@@ -42,4 +42,6 @@ EVENT_TIMER_TICK = "timer.tick"               # 每秒钟报一次时：附带�
 EVENT_TIMER_DONE = "timer.finished"           # 倒计时结束提醒：附带参数 seconds=总秒数
 EVENT_SKILL_RESULT = "skill.result"           # 技能执行结果广播：附带参数 text=要弹出的文字
 EVENT_CONFIRM_REQUEST = "skill.confirm_req"   # 遇到危险操作时，发事件请求用户确认
+EVENT_OPEN_CHAT = "app.open_chat"             # 打开桌宠对话输入框
+EVENT_MOVED = "pet.moved"                     # 桌宠窗口被拖动改变了位置
 

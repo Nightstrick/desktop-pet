@@ -1,11 +1,9 @@
-from pet.core.event_bus import bus, EVENT_CLICKED
-from PySide6.QtCore import Qt
+from pathlib import Path
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QColor, QPainter, QPixmap
-from pathlib import Path
 from PySide6.QtWidgets import QApplication, QMenu, QWidget  # QApplication 必须保留（startDragDistance 要用！），新增 QMenu
 from pet.core.event_bus import (
-    bus, EVENT_CLICKED,
+    bus, EVENT_CLICKED, EVENT_MOVED, EVENT_OPEN_CHAT,
     EVENT_TOGGLE_VISIBLE, EVENT_REQUEST_QUIT,
 )
 from pet.paths import SPRITES
@@ -76,6 +74,7 @@ class PetWindow(QWidget):
             if (now - self._press_pos).manhattanLength() >= QApplication.startDragDistance():
                 self._dragged = True
             self.move(now - self._drag_offset)
+            bus.emit(EVENT_MOVED)
             event.accept()
 
     def mouseReleaseEvent(self, event):
@@ -109,6 +108,9 @@ class PetWindow(QWidget):
         """右键菜单"""
 
         menu = QMenu(self)
+        act_chat = menu.addAction("💬 和桌宠说话")
+        act_chat.triggered.connect(
+            lambda: bus.emit(EVENT_OPEN_CHAT))
         act_toggle = menu.addAction("显示 / 隐藏")
         act_toggle.triggered.connect(
             lambda: bus.emit(EVENT_TOGGLE_VISIBLE))

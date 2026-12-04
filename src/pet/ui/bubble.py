@@ -1,6 +1,6 @@
 """桌面悬浮气泡 —— 在桌宠旁边显示一句话，也能弹带"确认/取消"按钮的框。"""
-from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath
+from PySide6.QtCore import QRect, Qt, QTimer
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPainterPath
 from PySide6.QtWidgets import QPushButton, QWidget
 
 from pet.core.logging import log, log_swallowed
@@ -33,6 +33,7 @@ class Bubble(QWidget):
 
         self._text = ""
         self._font = QFont("Microsoft YaHei", 10)
+        self.setFont(self._font)
 
         # 3. 定时隐藏闹钟（SingleShot=True 表示只响一次就停）
         self._hide_timer = QTimer(self)
@@ -40,22 +41,20 @@ class Bubble(QWidget):
         self._hide_timer.timeout.connect(self.hide)
 
     def show_text(self, text: str, ms: int = DEFAULT_MS):
-        """显示一句话，并根据字有多宽、有几行，自动把气泡撑到合适的大小。"""
+        """显示一句话，并根据文字自动换行后的真实宽高把气泡撑到合适大小。"""
         text = str(text or "").strip()
         if not text:
             return
 
         self._text = text
 
-        # 拿"字体尺子"(fontMetrics) 量一量这句话到底占多少像素宽
-        fm = self.fontMetrics()
-        lines = self._text.split("\n")
-        max_line_width = max(fm.horizontalAdvance(line) for line in lines)
+        # 用实际显示的字体测量自动换行（最多 320px 宽）后的真实矩形大小
+        fm = QFontMetrics(self._font)
+        flags = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop | Qt.TextFlag.TextWordWrap
+        text_rect = fm.boundingRect(QRect(0, 0, 320, 10000), flags, self._text)
 
-        # 宽：按最长那一行加上左右留白 32px，最宽不超过 360px，最窄不小于 90px
-        calculated_w = min(360, max_line_width + 32)
-        # 高：一行字的高度 × 行数 + 上下留白 22px，最矮不小于 38px
-        calculated_h = fm.height() * len(lines) + 22
+        calculated_w = text_rect.width() + 34
+        calculated_h = text_rect.height() + 24
 
         self.resize(max(90, calculated_w), max(38, calculated_h))
 
@@ -75,12 +74,12 @@ class Bubble(QWidget):
         p.setBrush(QColor(255, 255, 255, 238))
         p.drawPath(_create_bubble_path(self.width(), self.height()))
 
-        # 2. 画深灰色文字（上下左右往里缩，留出内边距，不贴边）
+        # 2. 画深灰色文字（开启 TextWordWrap，字多时自动换行不会裁断）
         p.setPen(QColor(60, 60, 60))
         p.setFont(self._font)
         p.drawText(
-            self.rect().adjusted(14, 8, -14, -8),
-            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+            self.rect().adjusted(14, 10, -14, -10),
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter | Qt.TextFlag.TextWordWrap,
             self._text,
         )
 
@@ -99,6 +98,7 @@ class ConfirmBubble(QWidget):
 
         self._text = ""
         self._font = QFont("Microsoft YaHei", 10)
+        self.setFont(self._font)
         self._callback = None  # 记住"用户点完按钮后要通知谁"
 
         # 创建确认和取消两个按钮，放进当前气泡窗口里
@@ -116,14 +116,18 @@ class ConfirmBubble(QWidget):
         self._text = str(text or "").strip()
         self._callback = on_answer
 
-        fm = self.fontMetrics()
-        text_w = min(320, max(120, fm.horizontalAdvance(self._text) + 8))
-        self.resize(max(text_w + 32, 230), 96)
+        fm = QFontMetrics(self._font)
+        flags = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop | Qt.TextFlag.TextWordWrap
+        text_rect = fm.boundingRect(QRect(0, 0, 300, 10000), flags, self._text)
 
-        # 因为窗口背景是自己画的（没用布局管理器），直接手算两个按钮在右下角的位置
-        y = 58
-        self.btn_ok.setGeometry(self.width() - 150, y, 62, 26)
-        self.btn_cancel.setGeometry(self.width() - 78, y, 62, 26)
+        w = max(230, text_rect.width() + 34)
+        h = max(96, text_rect.height() + 66)
+        self.resize(w, h)
+
+        # 按动态算出的高度，把两个按钮贴到底部右下角
+        y = h - 38
+        self.btn_ok.setGeometry(w - 150, y, 62, 26)
+        self.btn_cancel.setGeometry(w - 78, y, 62, 26)
 
         self.show()
         self.raise_()
@@ -152,9 +156,9 @@ class ConfirmBubble(QWidget):
 
         p.setPen(QColor(60, 60, 60))
         p.setFont(self._font)
-        # 文字画在上半区，底下 -42 像素的位置留给那两个按钮
+        # 文字画在上半区（自动换行），底下 -44 像素的位置留给那两个按钮
         p.drawText(
-            self.rect().adjusted(14, 12, -14, -42),
-            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop,
+            self.rect().adjusted(14, 12, -14, -44),
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop | Qt.TextFlag.TextWordWrap,
             self._text,
         )

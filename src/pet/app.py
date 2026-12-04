@@ -5,7 +5,8 @@ from pet.core import constants as C
 from pet.core.event_bus import (
     bus, EVENT_CLICKED, EVENT_STATE_CHANGED,
     EVENT_TOGGLE_VISIBLE, EVENT_REQUEST_QUIT,
-    EVENT_TIMER_DONE,EVENT_SKILL_RESULT,
+    EVENT_TIMER_DONE, EVENT_SKILL_RESULT,
+    EVENT_OPEN_CHAT, EVENT_MOVED,
 )
 from pet.core.logging import log, setup_logging
 from pet.core.state_machine import StateMachine, PetState
@@ -16,7 +17,7 @@ from pet.ui.bubble import Bubble, ConfirmBubble
 from pet.skills.base import execute as run_skill
 from pet.ui.pet_window import PetWindow
 from pet.ui.tray import Tray
-from pet.ui.chat_input import ChatInputDialog
+from pet.ui.chat_input import ChatInputBar
 from pet.agent.agent import Agent                         # ← 新增 Agent 大脑
 from pet.agent.llm import OllamaLLM                       # ← 新增本地 Ollama 客户端
 
@@ -29,10 +30,12 @@ class PetApp:
         self.config = Config(CONFIG)
         self.state = StateMachine(PetState.IDLE)
 
-        # 2. 桌面窗口零件：小人主窗口 + 文字气泡 + 危险确认气泡
+        # 2. 桌面窗口零件：小人主窗口 + 文字气泡 + 危险确认气泡 + 悬浮输入条
         self.window = PetWindow(fps=C.DEFAULT_FPS)
         self.bubble = Bubble()
         self.confirm_bubble = ConfirmBubble()
+        self.chat_bar = ChatInputBar()
+        self.chat_bar.submitted.connect(self._on_chat_submitted)
 
         # 3. 后台服务：倒计时小管家（绑定给小人窗口当父对象）
         self.timer_service = TimerService(self.window)
@@ -69,9 +72,11 @@ class PetApp:
         bus.on(EVENT_TOGGLE_VISIBLE, lambda **kw: self.toggle_window())
         bus.on(EVENT_REQUEST_QUIT, lambda **kw: self.quit())
 
-        # 监听倒计时到点事件 + 技能结果广播事件
+        # 监听倒计时到点事件 + 技能结果广播事件 + 右键打开聊天 + 窗口拖动跟随
         bus.on(EVENT_TIMER_DONE, self._on_timer_done)
         bus.on(EVENT_SKILL_RESULT, lambda text="", **kw: self.show_bubble(text))
+        bus.on(EVENT_OPEN_CHAT, lambda **kw: self.open_chat_dialog())
+        bus.on(EVENT_MOVED, lambda **kw: self._sync_popup_positions())
 
         # ---------- 配置 ----------
     def _restore_position(self):
@@ -106,11 +111,13 @@ class PetApp:
             self.window.hide()
             self.bubble.hide()
             self.confirm_bubble.hide()
+            self.chat_bar.hide()
             log.info("隐藏")
         else:
             self._restore_position()
             self.window.show()
             self.window.raise_()
+            self._sync_popup_positions()
             log.info("显示")
     
     # ---------------- 执行技能并把结果弹成气泡 ----------------
@@ -120,25 +127,22 @@ class PetApp:
 
         # 如果被门卫拦下来了（比如锁屏还没确认），就弹带按钮的气泡问主人
         if res.need_confirm:
-            # 确认框摆在小人头顶正上方
-            self.confirm_bubble.move(self.window.x(), max(20, self.window.y() - 110))
             self.confirm_bubble.ask(
                 res.message,
                 # 主人点"确认"后，带着 confirmed=True 再重新走一遍当前函数即可通过门卫
                 lambda ok: self.run_skill_and_show(name, args, confirmed=True)
                 if ok else self.show_bubble("好哒，已为你取消该敏感操作~"),
             )
+            self._position_confirm_bubble()
             return
 
         # 正常结果：直接弹普通文字气泡
         self.show_bubble(res.message)
 
-    def show_bubble(self, text: str, ms: int = 3500):
-        """在桌宠旁边弹一个气泡；如果靠屏幕太边上，会自动换边避免跑出屏幕。"""
-        if not text:
-            return
-
+    def _position_bubble(self):
+        """根据当前桌宠位置，把回复气泡摆在最合适且不出屏幕的角落。"""
         bw = max(90, self.bubble.width())
+        bh = max(38, self.bubble.height())
         # ① 默认放小人右边
         x = self.window.x() + self.window.width() + 10
         y = self.window.y()
@@ -154,11 +158,55 @@ class PetApp:
                 x = screen.left() + 10
 
         # ④ 如果太靠屏幕底部，往上挪一挪，别被任务栏挡住
-        if y + 120 > screen.bottom():
-            y = screen.bottom() - 130
+        if y + bh + 12 > screen.bottom():
+            y = screen.bottom() - bh - 12
 
         self.bubble.move(x, y)
+
+    def _position_confirm_bubble(self):
+        """把高危确认气泡贴在小人头顶居中（太靠顶边时自动翻到脚下）。"""
+        cb_w = max(230, self.confirm_bubble.width())
+        cb_h = max(96, self.confirm_bubble.height())
+        screen = self.window.screen().availableGeometry()
+
+        x = self.window.x() + (self.window.width() - cb_w) // 2
+        x = max(screen.left() + 8, min(x, screen.right() - cb_w - 8))
+
+        y = self.window.y() - cb_h - 10
+        if y < screen.top() + 8:
+            y = self.window.y() + self.window.height() + 10
+        self.confirm_bubble.move(x, y)
+
+    def _position_chat_bar(self):
+        """把悬浮输入条贴在小人正下方（靠近任务栏时自动翻到头顶）。"""
+        bar_w = self.chat_bar.width()
+        bar_h = self.chat_bar.height()
+        screen = self.window.screen().availableGeometry()
+
+        x = self.window.x() + (self.window.width() - bar_w) // 2
+        x = max(screen.left() + 8, min(x, screen.right() - bar_w - 8))
+
+        y = self.window.y() + self.window.height() + 8
+        if y + bar_h > screen.bottom() - 8:
+            y = self.window.y() - bar_h - 8
+        self.chat_bar.move(x, y)
+
+    def _sync_popup_positions(self):
+        """拖动桌宠移动时，让正在显示的气泡、确认框、输入条一起跟着走。"""
+        if self.bubble.isVisible():
+            self._position_bubble()
+        if self.confirm_bubble.isVisible():
+            self._position_confirm_bubble()
+        if self.chat_bar.isVisible():
+            self._position_chat_bar()
+
+    def show_bubble(self, text: str, ms: int = 3500):
+        """在桌宠旁边弹一个气泡；如果靠屏幕太边上，会自动换边避免跑出屏幕。"""
+        if not text:
+            return
         self.bubble.show_text(text, ms)
+        self._position_bubble()
+
     def _on_timer_done(self, seconds: int, **kw):
         """倒计时数到 0 了：头顶弹气泡 + 右下角系统通知双提醒。"""
         m, s = divmod(int(seconds), 60)
@@ -170,17 +218,16 @@ class PetApp:
         self.tray.notify("桌宠闹钟提醒", f"主人，你预定的 {time_text} 倒计时已经到点咯！")
 
     def open_chat_dialog(self):
-        """弹出简洁输入条，把你输入的话交给 Agent 处理并回气泡。"""
-        user_msg = ChatInputDialog.get_message(self.window)
-        if not user_msg:
-            return
-        # 1. 先弹"正在思考"提示（因为本地大模型第一次加载可能要几秒，免得用户以为卡死了）
+        """在桌宠身边弹出悬浮圆角输入条。"""
+        self._position_chat_bar()
+        self.chat_bar.open_bar()
+
+    def _on_chat_submitted(self, user_msg: str):
+        """用户点击发送或回车后，先弹思考气泡再交给 Agent 处理。"""
         self.show_bubble("大脑正在飞速运转中…💭", ms=8000)
+        QApplication.processEvents()
 
-        # 2. 交给 Agent 大脑思考并执行对应技能
         reply = self.agent.handle(user_msg)
-
-        # 3. 拿到最终结果后，立刻用回答把气泡替换掉
         self.show_bubble(reply, ms=4500)
 
     # ---- 生命周期 ----
@@ -197,5 +244,6 @@ class PetApp:
         self.tray.hide()
         self.bubble.close()               # ← 加：关气泡
         self.confirm_bubble.close()       # ← 加：关确认气泡
+        self.chat_bar.close()             # ← 加：关悬浮输入条
         self.window.close()
         QApplication.quit()

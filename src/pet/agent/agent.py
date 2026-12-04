@@ -59,6 +59,67 @@ def build_system_prompt() -> str:
 现在开始："""
 
 # ---------------- L0 备胎方案：如果 Ollama 没开，直接靠下面这些关键词死规则顶上 ----------------
+CN_DIGITS = {"零": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
+KNOWN_APPS = ("计算器", "画图", "浏览器", "资源管理器", "文件夹", "终端", "cmd", "记事本")
+
+
+def _cn_num_to_int(token: str) -> Optional[int]:
+    """把 '10'、'十'、'十五'、'二十' 这种常见数字文本转成整数。"""
+    s = token.strip()
+    if not s:
+        return None
+    if s.isdigit():
+        return int(s)
+    if s == "十":
+        return 10
+    if "十" in s:
+        left, _, right = s.partition("十")
+        tens = CN_DIGITS.get(left, 1) if left else 1
+        ones = CN_DIGITS.get(right, 0) if right else 0
+        return tens * 10 + ones
+    if len(s) == 1 and s in CN_DIGITS:
+        return CN_DIGITS[s]
+    return None
+
+
+def _parse_duration_seconds(text: str) -> Optional[int]:
+    """从话里抠出倒计时总秒数：支持 '10秒'、'3分钟'、'1分30秒'、'十秒'、'半分钟'。"""
+    total = 0
+    matched = False
+    if "半小时" in text:
+        total += 1800
+        matched = True
+    if "半分钟" in text:
+        total += 30
+        matched = True
+
+    for num_str, unit in re.findall(r"(\d+|[零一二两三四五六七八九十]+)\s*(小时|时|分钟|分|秒钟|秒)", text):
+        val = _cn_num_to_int(num_str)
+        if val is None or val <= 0:
+            continue
+        matched = True
+        if unit in ("小时", "时"):
+            total += val * 3600
+        elif unit in ("分钟", "分"):
+            total += val * 60
+        else:
+            total += val
+
+    return max(1, total) if matched and total > 0 else None
+
+
+def _extract_app_name(text: str) -> str:
+    """从 '帮我打开计算器' 这类话里挑出软件名。"""
+    lower = text.lower()
+    for app_name in KNOWN_APPS:
+        if app_name in lower:
+            return app_name
+    m = re.search(r"打开(?:一下)?\s*([^\s，。！？~]+)", text)
+    if m:
+        return m.group(1)
+    return "记事本"
+
+
 FALLBACK_RULES = [
     (r"几点|时间|日期|星期", "get_time", {}),
     (r"倒计时|计时|定时", "set_timer", {"seconds": 60}),
@@ -155,10 +216,29 @@ class Agent:
         return res.message
 
     def _fallback_rule_engine(self, text: str) -> str:
-        """L0 关键词兜底方案：大模型挂掉时，用简单的正则匹配几个常用指令。"""
+        """L0 关键词兜底方案：大模型挂掉时，用正则把秒数、软件名抠出来照常跑。"""
         log.info("走入 L0 关键词降级流水线: %s", text)
-        for pattern, tool_name, default_args in FALLBACK_RULES:
-            if re.search(pattern, text):
-                res = execute(tool_name, default_args, ctx=self.ctx)
-                return res.message
+
+        # 1. 倒计时 / 定时提醒（或者直接说了 "10秒" / "3分钟"）：真正抠出秒数！
+        duration_secs = _parse_duration_seconds(text)
+        if duration_secs is not None or re.search(r"倒计时|计时|定时|提醒", text):
+            secs = duration_secs if duration_secs is not None else 60
+            res = execute("set_timer", {"seconds": secs}, ctx=self.ctx)
+            return res.message
+
+        # 2. 高危锁屏：离线也要走安全确认，不能直接把屏幕锁了
+        if re.search(r"锁屏|锁定屏幕|锁一下", text):
+            skill_obj = REGISTRY.get("lock_screen")
+            self._pending_dangerous_action = ("lock_screen", {})
+            desc = skill_obj.description if skill_obj else "锁定电脑屏幕"
+            return f"主人，执行「{desc}」会打断你当前的操作，确定要执行吗？回复「确认」我就做哦。"
+
+        # 3. 查时间 / 日期
+        if re.search(r"几点|时间|日期|星期", text):
+            return execute("get_time", {}, ctx=self.ctx).message
+
+        # 4. 打开应用：优先抠出具体软件名
+        if re.search(r"打开|记事本|计算器|画图|浏览器", text):
+            return execute("open_app", {"name": _extract_app_name(text)}, ctx=self.ctx).message
+
         return "桌宠这会儿大脑稍微有点放空，主人说点简单的？比如问我几点、设个倒计时、或者打开记事本~"
