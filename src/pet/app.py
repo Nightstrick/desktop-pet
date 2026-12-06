@@ -2,11 +2,14 @@ from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QApplication
 from pet.core.config import Config
 from pet.core import constants as C
+from PySide6.QtGui import QIcon
+from pet.core.asset_manager import AssetManager
 from pet.core.event_bus import (
     bus, EVENT_CLICKED, EVENT_STATE_CHANGED,
     EVENT_TOGGLE_VISIBLE, EVENT_REQUEST_QUIT,
     EVENT_TIMER_DONE, EVENT_SKILL_RESULT,
-    EVENT_OPEN_CHAT, EVENT_MOVED,
+    EVENT_OPEN_CHAT, EVENT_TOGGLE_CHAT, EVENT_MOVED,
+    EVENT_DRAG_START, EVENT_DRAG_END, EVENT_ANIM_FINISHED,
 )
 from pet.core.logging import log, setup_logging
 from pet.core.state_machine import StateMachine, PetState
@@ -32,6 +35,10 @@ class PetApp:
 
         # 2. 桌面窗口零件：小人主窗口 + 文字气泡 + 危险确认气泡 + 悬浮输入条
         self.window = PetWindow(fps=C.DEFAULT_FPS)
+        # 紧接在 self.window = PetWindow(...) 之后：加载素材管家、提前预切所有动画并播待机动作
+        self.assets = AssetManager()
+        self.assets.preload()
+        self.window.play_clip(self.assets.get(PetState.IDLE.value))
         self.bubble = Bubble()
         self.confirm_bubble = ConfirmBubble()
         self.chat_bar = ChatInputBar()
@@ -60,6 +67,10 @@ class PetApp:
             on_quit=self.quit,
             on_chat=self.open_chat_dialog,  # ← 接入点菜单后的弹窗动作
         )
+        # 紧接在 self.tray = Tray(...) 之后：如果素材里有真人物图，顺便把托盘图标也换成小人头像
+        icon_pm = self.assets.get_icon_pixmap()
+        if icon_pm is not None:
+            self.tray.icon.setIcon(QIcon(icon_pm))
 
         # 7. 接好各个事件频道的电线，恢复上次关闭时的窗口位置
         self._wire_events()
@@ -76,7 +87,11 @@ class PetApp:
         bus.on(EVENT_TIMER_DONE, self._on_timer_done)
         bus.on(EVENT_SKILL_RESULT, lambda text="", **kw: self.show_bubble(text))
         bus.on(EVENT_OPEN_CHAT, lambda **kw: self.open_chat_dialog())
+        bus.on(EVENT_TOGGLE_CHAT, lambda **kw: self.toggle_chat_dialog())
         bus.on(EVENT_MOVED, lambda **kw: self._sync_popup_positions())
+        bus.on(EVENT_DRAG_START, lambda **kw: self.state.to(PetState.DRAG))
+        bus.on(EVENT_DRAG_END, lambda **kw: (self.state.to(PetState.IDLE), self._save_position()))
+        bus.on(EVENT_ANIM_FINISHED, self._on_anim_finished)
 
         # ---------- 配置 ----------
     def _restore_position(self):
@@ -92,18 +107,23 @@ class PetApp:
         log.info("保存位置 (%s, %s)", self.window.x(), self.window.y())
 
      # ---------------- 动画状态与点击响应 ----------------
+    def _on_state_changed(self, new, **kw):
+        """状态切换时，让素材管家拿对应动作剪辑播出来。"""
+        self.window.play_clip(self.assets.get(new))
+
+    def _on_anim_finished(self, next_state: str = "idle", **kw):
+        """单次动作（比如 happy）播到最后一帧了，自动切回待机。"""
+        target = PetState(next_state) if next_state in [s.value for s in PetState] else PetState.IDLE
+        self.state.to(target)
+
     def _on_clicked(self, **kw):
-        """被点击 → 切到 happy，1 秒后回 idle"""
-        if self.state.to(PetState.HAPPY):
+        """被点击 → 切到 happy，播完自然回 idle；如果 happy 是循环散图则保底 1 秒后切回。"""
+        clip = self.assets.get(PetState.HAPPY.value)
+        if self.state.to(PetState.HAPPY) and clip.loop:
             QTimer.singleShot(
                 C.HAPPY_DURATION_MS,
                 lambda: self.state.to(PetState.IDLE),
             )
-
-    def _on_state_changed(self, new, **kw):
-        """状态变了 :换对应动画"""
-        self.window.load_animation(SPRITES / new)
-
     # ---------- 显示 / 隐藏 ----------
     def toggle_window(self):
         if self.window.isVisible():
@@ -140,19 +160,19 @@ class PetApp:
         self.show_bubble(res.message)
 
     def _position_bubble(self):
-        """根据当前桌宠位置，把回复气泡摆在最合适且不出屏幕的角落。"""
+        """根据当前桌宠位置，把回复气泡贴近小人身体旁边且不出屏幕。"""
         bw = max(90, self.bubble.width())
         bh = max(38, self.bubble.height())
-        # ① 默认放小人右边
-        x = self.window.x() + self.window.width() + 10
-        y = self.window.y()
+        # ① 默认贴着小人右侧（往里收 60px 抵消图片四周透明空白）
+        x = self.window.x() + self.window.width() - 60
+        y = self.window.y() + 45
 
         # 拿到除掉下方任务栏之后的可视屏幕范围
         screen = self.window.screen().availableGeometry()
 
-        # ② 如果右边放不下（跑出屏幕右边界），改放到小人左边
+        # ② 如果右边放不下（跑出屏幕右边界），改放到小人左侧
         if x + bw > screen.right():
-            x = self.window.x() - bw - 10
+            x = self.window.x() - bw + 60
             # ③ 如果左边也放不下，就紧贴屏幕最左边
             if x < screen.left():
                 x = screen.left() + 10
@@ -164,7 +184,7 @@ class PetApp:
         self.bubble.move(x, y)
 
     def _position_confirm_bubble(self):
-        """把高危确认气泡贴在小人头顶居中（太靠顶边时自动翻到脚下）。"""
+        """把高危确认气泡贴近小人头顶居中（太靠顶边时自动翻到脚下）。"""
         cb_w = max(230, self.confirm_bubble.width())
         cb_h = max(96, self.confirm_bubble.height())
         screen = self.window.screen().availableGeometry()
@@ -172,13 +192,13 @@ class PetApp:
         x = self.window.x() + (self.window.width() - cb_w) // 2
         x = max(screen.left() + 8, min(x, screen.right() - cb_w - 8))
 
-        y = self.window.y() - cb_h - 10
+        y = self.window.y() - cb_h + 32
         if y < screen.top() + 8:
-            y = self.window.y() + self.window.height() + 10
+            y = self.window.y() + self.window.height() - 32
         self.confirm_bubble.move(x, y)
 
     def _position_chat_bar(self):
-        """把悬浮输入条贴在小人正下方（靠近任务栏时自动翻到头顶）。"""
+        """把悬浮输入条贴近小人脚下（靠近任务栏时自动翻到头顶）。"""
         bar_w = self.chat_bar.width()
         bar_h = self.chat_bar.height()
         screen = self.window.screen().availableGeometry()
@@ -186,9 +206,9 @@ class PetApp:
         x = self.window.x() + (self.window.width() - bar_w) // 2
         x = max(screen.left() + 8, min(x, screen.right() - bar_w - 8))
 
-        y = self.window.y() + self.window.height() + 8
+        y = self.window.y() + self.window.height() - 32
         if y + bar_h > screen.bottom() - 8:
-            y = self.window.y() - bar_h - 8
+            y = self.window.y() - bar_h + 32
         self.chat_bar.move(x, y)
 
     def _sync_popup_positions(self):
@@ -221,6 +241,13 @@ class PetApp:
         """在桌宠身边弹出悬浮圆角输入条。"""
         self._position_chat_bar()
         self.chat_bar.open_bar()
+
+    def toggle_chat_dialog(self):
+        """双击开关输入框：开着就藏起来，藏着就弹出来。"""
+        if self.chat_bar.isVisible():
+            self.chat_bar.hide()
+        else:
+            self.open_chat_dialog()
 
     def _on_chat_submitted(self, user_msg: str):
         """用户点击发送或回车后，先弹思考气泡再交给 Agent 处理。"""

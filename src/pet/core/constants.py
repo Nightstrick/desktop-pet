@@ -1,7 +1,7 @@
 """共享常量 —— 改一处全生效。"""
 
 # 动画
-DEFAULT_FPS = 12
+DEFAULT_FPS = 24
 ANIM_IDLE = "idle"
 ANIM_HAPPY = "happy"
 ANIM_SLEEP = "sleep"

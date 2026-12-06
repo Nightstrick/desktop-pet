@@ -1,0 +1,42 @@
+{
+  "drag": {
+    "sheet": "drag_sheet.png",
+    "frame_width": 360,
+    "frame_height": 360,
+    "columns": 12,
+    "count": 144,
+    "fps": 24,
+    "loop": true,
+    "next": null
+  },
+  "happy": {
+    "sheet": "happy_sheet.png",
+    "frame_width": 360,
+    "frame_height": 360,
+    "columns": 12,
+    "count": 144,
+    "fps": 24,
+    "loop": false,
+    "next": "idle"
+  },
+  "idle": {
+    "sheet": "idle_sheet.png",
+    "frame_width": 360,
+    "frame_height": 360,
+    "columns": 12,
+    "count": 144,
+    "fps": 24,
+    "loop": true,
+    "next": null
+  },
+  "sleep": {
+    "sheet": "sleep_sheet.png",
+    "frame_width": 360,
+    "frame_height": 360,
+    "columns": 12,
+    "count": 192,
+    "fps": 24,
+    "loop": true,
+    "next": null
+  }
+}

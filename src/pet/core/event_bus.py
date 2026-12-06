@@ -44,4 +44,7 @@ EVENT_SKILL_RESULT = "skill.result"           # 技能执行结果广播：附�
 EVENT_CONFIRM_REQUEST = "skill.confirm_req"   # 遇到危险操作时，发事件请求用户确认
 EVENT_OPEN_CHAT = "app.open_chat"             # 打开桌宠对话输入框
 EVENT_MOVED = "pet.moved"                     # 桌宠窗口被拖动改变了位置
-
+EVENT_DRAG_START = "pet.drag_start"       # 鼠标开始拖动桌宠
+EVENT_DRAG_END = "pet.drag_end"           # 拖动松手结束
+EVENT_ANIM_FINISHED = "pet.anim_finished" # 单次动画播放到最后一帧（附带 next_state）
+EVENT_TOGGLE_CHAT = "app.toggle_chat"     # 双击小人开关对话输入框
