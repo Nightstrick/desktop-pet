@@ -19,18 +19,14 @@ MAX_SCAN_ITEMS = 1500  # 每次最多扫 1500 个条目，防止深层目录卡�
     name="search_files",
     description="按文件名关键词，在桌面或我的文档里安全搜索文件（只读不改）",
     parameters={
-        "type": "object",
-        "properties": {
-            "keyword": {
-                "type": "string",
-                "description": "文件名里包含的关键词，比如：报告、作业、resume",
-            },
-            "scope": {
-                "type": "string",
-                "description": "搜索范围：desktop（桌面）、documents（文档），不填默认两个都找",
-            },
+        "keyword": {
+            "type": "string",
+            "description": "文件名里包含的关键词，比如：报告、作业、resume",
         },
-        "required": ["keyword"],
+        "scope": {
+            "type": "string",
+            "description": "搜索范围：desktop（桌面）、documents（文档），不填默认两个都找",
+        },
     },
     category="文件",
 )

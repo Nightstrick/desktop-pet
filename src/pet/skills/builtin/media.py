@@ -37,19 +37,15 @@ def _press_virtual_key(vk_code: int, times: int = 1):
     name="media_control",
     description="控制系统音量（增大/减小/静音）或控制音乐视频播放（暂停/播放/上一首/下一首）",
     parameters={
-        "type": "object",
-        "properties": {
-            "action": {
-                "type": "string",
-                "enum": ["mute", "volume_up", "volume_down", "play_pause", "next", "prev"],
-                "description": "具体动作：mute静音、volume_up增大音量、volume_down减小音量、play_pause播放暂停、next下一首、prev上一首",
-            },
-            "steps": {
-                "type": "integer",
-                "description": "音量调节幅度（按下几次，默认 3 格，最多 15 格）",
-            },
+        "action": {
+            "type": "string",
+            "enum": ["mute", "volume_up", "volume_down", "play_pause", "next", "prev"],
+            "description": "具体动作：mute静音、volume_up增大音量、volume_down减小音量、play_pause播放暂停、next下一首、prev上一首",
         },
-        "required": ["action"],
+        "steps": {
+            "type": "integer",
+            "description": "音量调节幅度（按下几次，默认 3 格，最多 15 格）",
+        },
     },
     category="娱乐",
 )

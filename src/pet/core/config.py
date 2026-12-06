@@ -9,6 +9,12 @@ DEFAULTS = {
     "x": None,          # 窗口位置，None = 第一次运行，用默认（屏幕左上）
     "y": None,
     "fps": 12,
+    "llm_provider": "ollama",
+    "llm_model": "qwen2.5:3b",
+    "ollama_host": "http://127.0.0.1:11434",
+    "llm_base_url": "",
+    "llm_api_key": "",
+    "llm_think": False,
 }
 
 class Config:

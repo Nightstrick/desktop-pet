@@ -59,12 +59,9 @@ def _read_battery_info() -> str:
     name="system_status",
     description="查看当前电脑的内存占用、电池电量和硬盘剩余空间",
     parameters={
-        "type": "object",
-        "properties": {
-            "drive": {
-                "type": "string",
-                "description": "要检查的盘符，比如 C:\\ 或 D:\\，不填默认检查 C 盘",
-            }
+        "drive": {
+            "type": "string",
+            "description": "要检查的盘符，比如 C:\\ 或 D:\\，不填默认检查 C 盘",
         },
     },
     category="系统",

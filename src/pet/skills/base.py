@@ -20,13 +20,18 @@ class Skill:
 
     def schema(self) -> dict:
         """导出成标准的工具定义（完全对齐 Anthropic MCP 与 OpenAI Function Calling）。"""
+        props = _extract_properties(self.parameters)
+        if isinstance(self.parameters, dict) and isinstance(self.parameters.get("properties"), dict):
+            required = self.parameters.get("required", list(props.keys()))
+        else:
+            required = list(props.keys())
         return {
             "name": self.name,
             "description": self.description,
             "inputSchema": {
                 "type": "object",
-                "properties": self.parameters,
-                "required": list(self.parameters.keys()),
+                "properties": props,
+                "required": required,
             },
         }
 
@@ -52,6 +57,13 @@ def skill(name: str, description: str, parameters: dict = None, dangerous: bool 
     return decorator
 
 
+def _extract_properties(params: dict) -> dict:
+    """兼容扁平参数字典和已包装的 JSON Schema（含 properties 键）。"""
+    if isinstance(params, dict) and isinstance(params.get("properties"), dict):
+        return params["properties"]
+    return params or {}
+
+
 def as_tool_schemas() -> list[dict]:
     """导出全部已注册技能的标准工具契约列表（供 MCP 或大模型 Function Call 使用）。"""
     return [s.schema() for s in REGISTRY.values()]
@@ -61,8 +73,10 @@ def skill_list_text() -> str:
     """生成给 LLM 提示词看的纯文本技能清单（人类与小模型友好格式）。"""
     lines = []
     for s in REGISTRY.values():
+        props = _extract_properties(s.parameters)
         param_desc = ", ".join(
-            f"{k}: {v.get('type', 'any')}" for k, v in s.parameters.items()
+            f"{k}: {v.get('type', 'any') if isinstance(v, dict) else 'any'}"
+            for k, v in props.items()
         )
         flag = " [高危操作]" if s.dangerous else ""
         lines.append(f"{s.name}({param_desc}) : {s.description}{flag}")

@@ -22,7 +22,7 @@ from pet.ui.pet_window import PetWindow
 from pet.ui.tray import Tray
 from pet.ui.chat_input import ChatInputBar
 from pet.agent.agent import Agent                         # ← 新增 Agent 大脑
-from pet.agent.llm import OllamaLLM                       # ← 新增本地 Ollama 客户端
+from pet.agent.llm import create_llm                       # ← 按配置创建本地 Ollama 或外接 API 客户端
 from pet.agent.worker import AgentWorker                  # ← 后台异步思考线程
 from pet.core.behavior import BehaviorManager             # ← 主动陪伴管家（打瞌睡/喝水提醒）
 
@@ -57,9 +57,9 @@ class PetApp:
         }
 
         # 5. 装上 Agent 大脑
-        self.llm = OllamaLLM()
+        self.llm = create_llm(self.config)
         if not self.llm.is_available():
-            log.warning("检测到本地 Ollama 暂未就绪，Agent 将自动改用 L0 关键词规则兜底")
+            log.warning("检测到当前大模型客户端暂未就绪，Agent 将自动改用 L0 关键词规则兜底")
         self.agent = Agent(llm=self.llm, ctx=self.skill_ctx)
 
         # 5.5 异步思考工人控制变量（必须存成 self._worker，防止子线程半路被回收崩溃）

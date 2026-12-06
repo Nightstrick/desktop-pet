@@ -4,6 +4,14 @@ import re
 from typing import Tuple, Optional, Dict, Any, List
 
 
+def strip_think_tags(text: str) -> str:
+    """剥掉推理模型（如 Qwen3 / Qwen3.5 / Qwen4 / DeepSeek-R1）输出的 <think>...</think> 思考过程。"""
+    if not text or not isinstance(text, str):
+        return ""
+    cleaned = re.sub(r"<think>.*?(?:</think>|$)", "", text, flags=re.IGNORECASE | re.DOTALL)
+    return cleaned.strip()
+
+
 def _strip_markdown_fence(s: str) -> str:
     """剥掉 AI 喜欢在 JSON 外面套的 Markdown 代码框（```json ... ```）。"""
     s = s.strip()
@@ -62,7 +70,7 @@ def parse_tool_call(reply: str, registry_names: List[str] = None) -> Tuple[Optio
         return None, {}
 
     registry_names = registry_names or []
-    cleaned_str = _strip_markdown_fence(reply)
+    cleaned_str = _strip_markdown_fence(strip_think_tags(reply))
 
     # ---------------- 第 1 层：直接当标准 JSON 硬解（最理想情况） ----------------
     obj = None

@@ -34,5 +34,6 @@ logs/
 build/
 dist/
 
-# 本地生成的配置
-pet_config --short
+# 本地生成的配置（可能含个人坐标或 API Key，绝不进仓库）
+pet_config.json
+*.spec

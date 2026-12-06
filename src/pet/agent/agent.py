@@ -3,7 +3,7 @@ import re
 from typing import Optional, Tuple, Dict, Any
 
 from pet.agent.memory import Memory
-from pet.agent.parser import parse_tool_call
+from pet.agent.parser import parse_tool_call, strip_think_tags
 from pet.core.logging import log, log_swallowed
 from pet.skills.base import REGISTRY, execute, skill_list_text
 
@@ -208,12 +208,19 @@ class Agent:
             self.memory.add("assistant", fallback_res)
             return fallback_res
 
+        cleaned_reply = strip_think_tags(raw_llm_reply)
+        if not cleaned_reply:
+            fallback_res = self._fallback_rule_engine(user_input)
+            self.memory.add("user", user_input)
+            self.memory.add("assistant", fallback_res)
+            return fallback_res
+
         # ④ 用第 7.2 节的超耐摔解析器，从 AI 回复里抠出技能名和参数
-        tool_name, tool_args = parse_tool_call(raw_llm_reply, list(REGISTRY.keys()))
+        tool_name, tool_args = parse_tool_call(cleaned_reply, list(REGISTRY.keys()))
 
         # ⑤ 没抠出技能名 -> 说明 AI 在纯聊天，直接把话记进小本本并返回
         if not tool_name:
-            chat_reply = raw_llm_reply.strip()
+            chat_reply = cleaned_reply
             self.memory.add("user", user_input)
             self.memory.add("assistant", chat_reply)
             return chat_reply

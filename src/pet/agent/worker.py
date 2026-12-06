@@ -24,4 +24,4 @@ class AgentWorker(QThread):
             self.reply_ready.emit(reply or "")
         except Exception as exc:
             log_swallowed("agent.worker.run", exc)
-            self.failed.emit("小脑瓜刚刚走神了一下，主人再说一次好不好~")
+            self.failed.emit("刚刚走神了一下，麻烦主人再说一次~")
