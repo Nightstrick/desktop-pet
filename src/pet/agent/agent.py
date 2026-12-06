@@ -44,6 +44,15 @@ def build_system_prompt() -> str:
 用户：把屏幕锁了
 回复：{{"tool": "lock_screen", "args": {{}}}}
 
+用户：帮我看看电脑现在内存和电量还剩多少
+回复：{{"tool": "system_status", "args": {{}}}}
+
+用户：把电脑静音一下
+回复：{{"tool": "media_control", "args": {{"action": "mute"}}}}
+
+用户：帮我找一下桌面上的报告文件
+回复：{{"tool": "search_files", "args": {{"keyword": "报告"}}}}
+
 用户：你觉得我今天心情怎么样呀
 回复：听起来你有点想找人说说话呢，不管发生什么，我都会一直陪着你的~
 
@@ -118,6 +127,15 @@ def _extract_app_name(text: str) -> str:
     if m:
         return m.group(1)
     return "记事本"
+
+
+def _extract_search_keyword(text: str) -> str:
+    """从 '帮我找桌面上的报告文件' / '找文件 简历' 中提取文件名关键词。"""
+    m = re.search(r"(?:找文件|搜文件|搜索文件|找一下|搜一下|查找)\s*(.+)$", text)
+    kw = m.group(1).strip() if m else text.strip()
+    for noise in ("桌面上的", "桌面上", "桌面里的", "桌面里", "文档里的", "文档里", "里的", "上的", "文件", "的", "吧", "啊", "呢"):
+        kw = kw.replace(noise, "")
+    return kw.strip(" ，。！？~")
 
 
 FALLBACK_RULES = [
@@ -233,11 +251,35 @@ class Agent:
             desc = skill_obj.description if skill_obj else "锁定电脑屏幕"
             return f"主人，执行「{desc}」会打断你当前的操作，确定要执行吗？回复「确认」我就做哦。"
 
-        # 3. 查时间 / 日期
+        # 3. 查电脑内存 / 电量 / 磁盘空间
+        if re.search(r"内存|电量|电池|硬盘|空间|电脑状态", text):
+            return execute("system_status", {}, ctx=self.ctx).message
+
+        # 4. 音量与媒体控制
+        if "静音" in text:
+            return execute("media_control", {"action": "mute"}, ctx=self.ctx).message
+        if re.search(r"大点声|音量大|提高音量|调大.*音量|音量.*(?:调?大|高|加)", text):
+            return execute("media_control", {"action": "volume_up", "steps": 3}, ctx=self.ctx).message
+        if re.search(r"小点声|音量小|降低音量|调小.*音量|音量.*(?:调?小|低|减)", text):
+            return execute("media_control", {"action": "volume_down", "steps": 3}, ctx=self.ctx).message
+        if re.search(r"下一首|切歌", text):
+            return execute("media_control", {"action": "next"}, ctx=self.ctx).message
+        if "上一首" in text:
+            return execute("media_control", {"action": "prev"}, ctx=self.ctx).message
+        if re.search(r"暂停|播放", text):
+            return execute("media_control", {"action": "play_pause"}, ctx=self.ctx).message
+
+        # 5. 安全搜索桌面与文档文件
+        if re.search(r"找文件|搜文件|搜索文件|帮我找", text):
+            kw = _extract_search_keyword(text)
+            scope = "desktop" if "桌面" in text else ("documents" if "文档" in text else "all")
+            return execute("search_files", {"keyword": kw, "scope": scope}, ctx=self.ctx).message
+
+        # 6. 查时间 / 日期
         if re.search(r"几点|时间|日期|星期", text):
             return execute("get_time", {}, ctx=self.ctx).message
 
-        # 4. 打开应用：优先抠出具体软件名
+        # 7. 打开应用：优先抠出具体软件名
         if re.search(r"打开|记事本|计算器|画图|浏览器", text):
             return execute("open_app", {"name": _extract_app_name(text)}, ctx=self.ctx).message
 

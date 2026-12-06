@@ -23,6 +23,8 @@ from pet.ui.tray import Tray
 from pet.ui.chat_input import ChatInputBar
 from pet.agent.agent import Agent                         # ← 新增 Agent 大脑
 from pet.agent.llm import OllamaLLM                       # ← 新增本地 Ollama 客户端
+from pet.agent.worker import AgentWorker                  # ← 后台异步思考线程
+from pet.core.behavior import BehaviorManager             # ← 主动陪伴管家（打瞌睡/喝水提醒）
 
 class PetApp:
     def __init__(self):
@@ -60,6 +62,14 @@ class PetApp:
             log.warning("检测到本地 Ollama 暂未就绪，Agent 将自动改用 L0 关键词规则兜底")
         self.agent = Agent(llm=self.llm, ctx=self.skill_ctx)
 
+        # 5.5 异步思考工人控制变量（必须存成 self._worker，防止子线程半路被回收崩溃）
+        self._worker: AgentWorker | None = None
+        self._is_thinking = False
+
+        # 5.6 主动陪伴管家（默认 45 分钟提醒喝水，可在 pet_config.json 改）
+        break_mins = int(self.config.get("break_minutes", 45))
+        self.behavior = BehaviorManager(self.state, break_minutes=break_mins, parent=self.window)
+
         # 6. 右下角系统托盘图标
         self.tray = Tray(
             self.window,
@@ -89,7 +99,7 @@ class PetApp:
         bus.on(EVENT_OPEN_CHAT, lambda **kw: self.open_chat_dialog())
         bus.on(EVENT_TOGGLE_CHAT, lambda **kw: self.toggle_chat_dialog())
         bus.on(EVENT_MOVED, lambda **kw: self._sync_popup_positions())
-        bus.on(EVENT_DRAG_START, lambda **kw: self.state.to(PetState.DRAG))
+        bus.on(EVENT_DRAG_START, lambda **kw: (self.behavior.notify_activity(), self.state.to(PetState.DRAG)))
         bus.on(EVENT_DRAG_END, lambda **kw: (self.state.to(PetState.IDLE), self._save_position()))
         bus.on(EVENT_ANIM_FINISHED, self._on_anim_finished)
 
@@ -117,7 +127,8 @@ class PetApp:
         self.state.to(target)
 
     def _on_clicked(self, **kw):
-        """被点击 → 切到 happy，播完自然回 idle；如果 happy 是循环散图则保底 1 秒后切回。"""
+        """被点击 → 先唤醒活跃状态，再切到 happy；播完自然回 idle。"""
+        self.behavior.notify_activity()
         clip = self.assets.get(PetState.HAPPY.value)
         if self.state.to(PetState.HAPPY) and clip.loop:
             QTimer.singleShot(
@@ -239,23 +250,49 @@ class PetApp:
 
     def open_chat_dialog(self):
         """在桌宠身边弹出悬浮圆角输入条。"""
+        self.behavior.notify_activity()
+        if self._is_thinking:
+            self.show_bubble("等一下下嘛，我还在想刚才那个问题呢…💭", ms=2500)
+            return
         self._position_chat_bar()
         self.chat_bar.open_bar()
 
     def toggle_chat_dialog(self):
         """双击开关输入框：开着就藏起来，藏着就弹出来。"""
+        self.behavior.notify_activity()
         if self.chat_bar.isVisible():
             self.chat_bar.hide()
         else:
             self.open_chat_dialog()
 
     def _on_chat_submitted(self, user_msg: str):
-        """用户点击发送或回车后，先弹思考气泡再交给 Agent 处理。"""
-        self.show_bubble("大脑正在飞速运转中…💭", ms=8000)
-        QApplication.processEvents()
+        """用户点击发送或回车后，派给后台线程思考，主线程动画完全不卡顿。"""
+        self.behavior.notify_activity()
+        if self._is_thinking:
+            self.show_bubble("等一下下嘛，我还在想刚才那个问题呢…💭", ms=2500)
+            return
 
-        reply = self.agent.handle(user_msg)
-        self.show_bubble(reply, ms=4500)
+        self._is_thinking = True
+        self.show_bubble("大脑正在飞速运转中…💭", ms=15000)
+
+        worker = AgentWorker(self.agent, user_msg, parent=self.window)
+        worker.reply_ready.connect(self._on_agent_reply)
+        worker.failed.connect(self._on_agent_reply)
+        worker.finished.connect(self._on_worker_finished)
+        self._worker = worker
+        worker.start()
+
+    def _on_agent_reply(self, reply: str):
+        """后台线程算完答案后，安全回到主线程把结果气泡弹出来。"""
+        if reply:
+            self.show_bubble(reply, ms=5000)
+
+    def _on_worker_finished(self):
+        """工人下班了，解除思考锁并清理引用。"""
+        self._is_thinking = False
+        if self._worker is not None:
+            self._worker.deleteLater()
+            self._worker = None
 
     # ---- 生命周期 ----
     def start(self):
@@ -263,10 +300,14 @@ class PetApp:
         self.window.raise_()
         self.window.activateWindow()
         self.tray.show()
+        self.behavior.start()
 
     def quit(self):
         log.info("退出")
         self._save_position()
+        self.behavior.stop()
+        if self._worker is not None and self._worker.isRunning():
+            self._worker.wait(1500)
         self.timer_service.cancel()       # ← 加：停掉计时
         self.tray.hide()
         self.bubble.close()               # ← 加：关气泡
