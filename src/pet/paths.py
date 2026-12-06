@@ -1,19 +1,26 @@
-"""统一的路径解析 —— 源码运行和打包运行都能用"""
+"""统一的路径解析 —— 源码运行、PyInstaller 6 --onedir 和 --onefile 全兼容。"""
 import sys
 from pathlib import Path
 
 
-def project_root() -> Path:
-    """不管源码运行还是 PyInstaller 打包，都能拿到项目根目录"""
+def app_root() -> Path:
+    """放可写文件的地方（如 pet_config.json、日志）：打包后就在 .exe 旁边。"""
     if getattr(sys, "frozen", False):
-        # 打包后：素材在 exe 旁边
         return Path(sys.executable).parent
-    # 源码运行：从 src/pet/paths.py 往上三级 → 项目根
     return Path(__file__).resolve().parents[2]
 
 
-ROOT = project_root()
-ASSETS = ROOT / "assets"
+def resource_root() -> Path:
+    """放只读素材的地方（如 assets/）：PyInstaller 6 打包后会进 sys._MEIPASS（即 _internal）。"""
+    if getattr(sys, "frozen", False):
+        return Path(getattr(sys, "_MEIPASS", Path(sys.executable).parent))
+    return Path(__file__).resolve().parents[2]
+
+
+ROOT = app_root()
+RES_ROOT = resource_root()
+
+ASSETS = RES_ROOT / "assets"
 SPRITES = ASSETS / "sprites"
 AUDIO = ASSETS / "audio"
 MANIFEST = ASSETS / "animations.json"
