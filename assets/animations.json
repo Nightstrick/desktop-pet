@@ -99,6 +99,26 @@
     "loop": true,
     "next": null
   },
+  "thinking_ponder": {
+    "sheet": "thinking_ponder_sheet.png",
+    "frame_width": 540,
+    "frame_height": 540,
+    "columns": 12,
+    "count": 144,
+    "fps": 24,
+    "loop": true,
+    "next": null
+  },
+  "thinking_muse": {
+    "sheet": "thinking_muse_sheet.png",
+    "frame_width": 540,
+    "frame_height": 540,
+    "columns": 12,
+    "count": 144,
+    "fps": 24,
+    "loop": true,
+    "next": null
+  },
   "smug": {
     "sheet": "smug_sheet.png",
     "frame_width": 540,

@@ -32,6 +32,7 @@ from pet.core.logging import log_swallowed
 from pet.core.state_machine import PetState, STATE_META
 from pet.paths import CONFIG
 from pet.skills.base import REGISTRY
+from pet.skills.builtin.system import BROWSER_PRESETS
 from pet.ui.icons import make_icon
 from pet.ui.theme import (
     InsetGroup,
@@ -575,7 +576,7 @@ class SettingsDialog(QDialog):
         lay.setContentsMargins(24, 20, 24, 20)
         lay.setSpacing(12)
 
-        self._add_page_header(lay, "动作剧场与行为", "全部 24 套透明动画，点击卡片立即让真白在桌面上演出。")
+        self._add_page_header(lay, "动作剧场与行为", f"全部 {len(PetState)} 套透明动画，点击卡片立即让真白在桌面上演出。")
 
         # 筛选胶囊 + 快捷控制
         toolbar = QHBoxLayout()
@@ -833,6 +834,41 @@ class SettingsDialog(QDialog):
         )
         lay.addWidget(grp_hk)
 
+        self._add_group_title(lay, "网页与浏览器")
+        grp_web = self._make_inset_group()
+        self.cmb_browser = QComboBox(page)
+        for b_key, b_info in BROWSER_PRESETS.items():
+            self.cmb_browser.addItem(b_info[0], b_key)
+        self.cmb_browser.currentIndexChanged.connect(lambda _i: self._on_browser_changed())
+        self._add_control_row(grp_web, "默认使用浏览器", self.cmb_browser)
+
+        w_bpath, l_bpath = self._make_row_widget()
+        lbl_bpath = QLabel("自定义浏览器路径", w_bpath)
+        lbl_bpath.setFixedWidth(156)
+        self.ed_custom_browser = QLineEdit(w_bpath)
+        self.ed_custom_browser.setPlaceholderText("选择「自定义浏览器程序」时填入或浏览 .exe")
+        self.btn_browse_browser = QPushButton(" 浏览…", w_bpath)
+        self.btn_browse_browser.setProperty("class", "SoftBtn")
+        self.btn_browse_browser.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_browse_browser.clicked.connect(self._browse_custom_browser)
+        l_bpath.addWidget(lbl_bpath)
+        l_bpath.addWidget(self.ed_custom_browser, 1)
+        l_bpath.addWidget(self.btn_browse_browser)
+        grp_web.add_row(w_bpath)
+
+        self.cmb_search_engine = QComboBox(page)
+        for se_label, se_key in (
+            ("必应 Bing", "bing"),
+            ("百度", "baidu"),
+            ("Google", "google"),
+            ("哔哩哔哩 B站", "bilibili"),
+            ("GitHub", "github"),
+            ("知乎", "zhihu"),
+        ):
+            self.cmb_search_engine.addItem(se_label, se_key)
+        self._add_control_row(grp_web, "默认搜索引擎", self.cmb_search_engine)
+        lay.addWidget(grp_web)
+
         by_cat: dict[str, list] = {}
         for sk in REGISTRY.values():
             by_cat.setdefault(sk.category, []).append(sk)
@@ -1021,6 +1057,16 @@ class SettingsDialog(QDialog):
         self.cmb_hotkey.setCurrentIndex(idx_hk if idx_hk >= 0 else 0)
         self.sw_shell.setChecked(bool(c.get("allow_shell_skill", True)))
 
+        b_key = str(c.get("preferred_browser", "system") or "system").lower()
+        idx_br = self.cmb_browser.findData(b_key)
+        self.cmb_browser.setCurrentIndex(idx_br if idx_br >= 0 else 0)
+        self.ed_custom_browser.setText(str(c.get("custom_browser_path", "") or ""))
+        self._on_browser_changed()
+
+        se_key = str(c.get("default_search_engine", "bing") or "bing").lower()
+        idx_se = self.cmb_search_engine.findData(se_key)
+        self.cmb_search_engine.setCurrentIndex(idx_se if idx_se >= 0 else 0)
+
         disabled = set(c.get("disabled_skills", []) or [])
         for name, sw in self._skill_switches.items():
             sw.setChecked(name not in disabled)
@@ -1091,6 +1137,7 @@ class SettingsDialog(QDialog):
         self.btn_probe.setIcon(make_icon("search", t["text"], 14))
         self.btn_clear_mem.setIcon(make_icon("trash", t["text_muted"], 14))
         self.btn_add_dir.setIcon(make_icon("folder", t["text"], 14))
+        self.btn_browse_browser.setIcon(make_icon("folder", t["text"], 14))
         self.btn_add_note.setIcon(make_icon("plus", "#FFFFFF", 14))
         self.btn_open_dir.setIcon(make_icon("folder", t["text"], 14))
 
@@ -1168,6 +1215,16 @@ class SettingsDialog(QDialog):
     def _on_persona_changed(self):
         is_custom = self.seg_persona.value() == "custom"
         self.ed_custom_persona.setEnabled(is_custom)
+
+    def _on_browser_changed(self):
+        is_custom = self.cmb_browser.currentData() == "custom"
+        self.ed_custom_browser.setEnabled(is_custom)
+        self.btn_browse_browser.setEnabled(is_custom)
+
+    def _browse_custom_browser(self):
+        path, _ = QFileDialog.getOpenFileName(self, "选择浏览器可执行程序", "", "可执行文件 (*.exe);;所有文件 (*)")
+        if path:
+            self.ed_custom_browser.setText(path)
 
     def _clear_agent_memory(self):
         if self.agent is not None:
@@ -1350,6 +1407,9 @@ class SettingsDialog(QDialog):
             "custom_persona": self.ed_custom_persona.toPlainText().strip(),
             "global_hotkey": str(self.cmb_hotkey.currentData() or "Alt+Space"),
             "allow_shell_skill": self.sw_shell.isChecked(),
+            "preferred_browser": str(self.cmb_browser.currentData() or "system"),
+            "custom_browser_path": self.ed_custom_browser.text().strip(),
+            "default_search_engine": str(self.cmb_search_engine.currentData() or "bing"),
             "disabled_skills": disabled_skills,
             "custom_apps": custom_apps,
             "extra_search_dirs": extra_dirs,
@@ -1362,9 +1422,10 @@ class SettingsDialog(QDialog):
         _set_windows_autostart(self.sw_autostart.isChecked())
         self._saved_committed = True
         self.lbl_footer_status.setText("设置已保存并生效。")
-        bus.emit(EVENT_CONFIG_CHANGED)
         if callable(self._on_applied):
             self._on_applied()
+        else:
+            bus.emit(EVENT_CONFIG_CHANGED)
         self.accept()
 
     def reject(self):

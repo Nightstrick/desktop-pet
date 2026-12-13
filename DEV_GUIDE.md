@@ -26,7 +26,7 @@ flowchart TD
 
     subgraph Core["核心运行层 (src/pet/core/)"]
         Config["Config (pet_config.json)"]
-        SM["StateMachine (24 PetState + ALLOWED)"]
+        SM["StateMachine (26 PetState + ALLOWED)"]
         Assets["AssetManager (LRU=6 + QThread异步解码 + 2x缩略图)"]
         Behavior["BehaviorManager (1.5s键鼠场景感知 + 权重轮换 + 巡逻)"]
     end
@@ -63,7 +63,7 @@ flowchart TD
 ```text
 desktop-pet/
 ├── assets/
-│   ├── animations.json          # 24 套动作清单（cols/frames/fps/size/loop/next）
+│   ├── animations.json          # 26 套动作清单（cols/frames/fps/size/loop/next）
 │   ├── sprites/                 # 预处理 540x540 透明精灵网格大图（*_sheet.png，不入Git）
 │   └── thumbs/                  # 预处理 256x256 设置中心缩略图（*.png，不入Git）
 ├── src/pet/
@@ -118,12 +118,12 @@ desktop-pet/
 
 ---
 
-## 3. 24 套动作、缓存机制与隐私安全场景感知
+## 3. 26 套动作、缓存机制与隐私安全场景感知
 
-### 3.1 24 状态分类
+### 3.1 26 状态分类
 在 `src/pet/core/state_machine.py` 中定义：
 - **待机与休息（4）**：`idle`（常驻循环）、`sleepy`（单次→自动入睡）、`sleep`（循环深睡）、`curious`（单次好奇张望）
-- **情绪反应（8）**：`happy`、`shy`、`angry`、`surprised`、`sad`、`smug`、`excited`（以上单次）、`thinking`（循环托腮思考）
+- **情绪反应（10）**：`happy`、`shy`、`angry`、`surprised`、`sad`、`smug`、`excited`（以上单次）、`thinking`（托腮思考）、`thinking_ponder`（抱臂沉思）、`thinking_muse`（背手望天，以上循环并在 AI 思考时轮换）
 - **对话与移动（3）**：`speaking`、`walk`、`run`（循环，朝右行走时通过 `set_flipped(True)` 水平镜像）
 - **日常陪伴与互动（9）**：`wave`、`stretch`、`eat`、`drink_tea`、`peekaboo`（以上单次）、`read_book`、`coding`、`music`、`drag`（以上循环）
 
@@ -136,7 +136,7 @@ desktop-pet/
 - **零键盘钩子 / 零按键记录**：`_on_sense_tick()`（1.5 秒一次）仅调用 Win32 `GetLastInputInfo()`（获取全局键鼠最后输入毫秒时间戳）与 `GetCursorPos()`（鼠标坐标）和 `GetForegroundWindow()` / `GetWindowTextW()`（当前前台窗口标题）。
 - **触发条件**：
   - 当系统输入时间戳推进，且鼠标几乎静止（`dx, dy <= 6`）或当前窗口属于编程/终端类标题（`_CODE_APP_HINTS`）连续 2 个周期时，认定用户在专注敲代码，平滑切换 `PetState.CODING`（陪你写代码）；持续约 45 秒或停手后伸懒腰（`STRETCH`）休息。
-  - 日常随机小动作采用 `_pick_weighted_ambient()`，结合「距离上次播放时间（久未播放加权 2.6x）」「早/中/晚时段权重」「当前前台窗口类型（听歌软件加权 `MUSIC`、文档/阅读加权 `READ_BOOK`/`DRINK_TEA`）」，让 24 套动作均衡露面。
+  - 日常随机小动作采用 `_pick_weighted_ambient()`，结合「距离上次播放时间（久未播放加权 2.6x）」「早/中/晚时段权重」「当前前台窗口类型（听歌软件加权 `MUSIC`、文档/阅读加权 `READ_BOOK`/`DRINK_TEA`）」，让 26 套动作均衡露面。
   - 可在设置「动作剧场 -> 场景与打字感知联动」一键关闭。
 
 ---

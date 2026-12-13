@@ -49,6 +49,9 @@ class PetApp:
     def __init__(self):
         setup_logging()
         log.info("启动桌宠 v2.0")
+        qapp = QApplication.instance()
+        if qapp is not None:
+            qapp.setQuitOnLastWindowClosed(False)
 
         # 1. 配置与 24 状态机
         self.config = Config(CONFIG)
@@ -90,6 +93,7 @@ class PetApp:
 
         self._worker: AgentWorker | None = None
         self._is_thinking = False
+        self._last_thinking_state: PetState | None = None
         self._settings_dlg: SettingsDialog | None = None
 
         # 5.5 表情/点播自动复位定时器
@@ -453,7 +457,11 @@ class PetApp:
         self._is_thinking = True
         self._update_ai_status_dot()
         self._emotion_reset_timer.stop()
-        self.state.to(PetState.THINKING)
+        think_pool = [PetState.THINKING, PetState.THINKING_PONDER, PetState.THINKING_MUSE]
+        candidates = [st for st in think_pool if st != self._last_thinking_state] or think_pool
+        think_st = random.choice(candidates)
+        self._last_thinking_state = think_st
+        self.state.to(think_st)
         self.show_bubble("正在思考并处理中…💭", ms=18000)
 
         worker = AgentWorker(

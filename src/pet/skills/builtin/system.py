@@ -7,8 +7,128 @@ import shutil
 import subprocess
 import urllib.parse
 import webbrowser
+try:
+    import winreg
+except ImportError:  # pragma: no cover
+    winreg = None
 
 from pet.skills.base import skill
+
+
+BROWSER_PRESETS: dict[str, tuple[str, tuple[str, ...], tuple[str, ...]]] = {
+    "system": ("跟随系统默认浏览器", (), ()),
+    "edge": (
+        "Microsoft Edge",
+        ("msedge.exe",),
+        (
+            r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+            r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+        ),
+    ),
+    "chrome": (
+        "Google Chrome",
+        ("chrome.exe",),
+        (
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+            str(Path.home() / "AppData" / "Local" / "Google" / "Chrome" / "Application" / "chrome.exe"),
+        ),
+    ),
+    "firefox": (
+        "Mozilla Firefox",
+        ("firefox.exe",),
+        (
+            r"C:\Program Files\Mozilla Firefox\firefox.exe",
+            r"C:\Program Files (x86)\Mozilla Firefox\firefox.exe",
+        ),
+    ),
+    "quark": (
+        "夸克浏览器 Quark",
+        ("quark.exe",),
+        (
+            str(Path.home() / "AppData" / "Local" / "Programs" / "Quark" / "quark.exe"),
+            r"C:\Program Files\Quark\quark.exe",
+            r"C:\Program Files (x86)\Quark\quark.exe",
+        ),
+    ),
+    "brave": (
+        "Brave",
+        ("brave.exe",),
+        (
+            r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe",
+            str(Path.home() / "AppData" / "Local" / "BraveSoftware" / "Brave-Browser" / "Application" / "brave.exe"),
+        ),
+    ),
+    "360": (
+        "360 安全/极速浏览器",
+        ("360se.exe", "360chrome.exe"),
+        (
+            str(Path.home() / "AppData" / "Roaming" / "360se6" / "Application" / "360se.exe"),
+            str(Path.home() / "AppData" / "Local" / "360Chrome" / "Chrome" / "Application" / "360chrome.exe"),
+        ),
+    ),
+    "custom": ("自定义浏览器程序", (), ()),
+}
+
+
+def _find_browser_executable(preset: str, custom_path: str = "") -> str | None:
+    """按预设或自定义路径查找浏览器可执行文件。"""
+    key = (preset or "system").strip().lower()
+    if key == "system":
+        return None
+    if key == "custom":
+        cp = (custom_path or "").strip().strip('"')
+        return cp if cp and Path(cp).is_file() else None
+
+    entry = BROWSER_PRESETS.get(key)
+    if not entry:
+        return None
+    _, exes, fallbacks = entry
+
+    for exe in exes:
+        found = shutil.which(exe)
+        if found:
+            return found
+
+    for fb in fallbacks:
+        if Path(fb).is_file():
+            return fb
+
+    if winreg is not None:
+        for exe in exes:
+            subkey = rf"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\{exe}"
+            for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+                try:
+                    with winreg.OpenKey(hive, subkey) as k:
+                        val, _ = winreg.QueryValueEx(k, None)
+                        p = str(val or "").strip().strip('"')
+                        if p and Path(p).is_file():
+                            return p
+                except OSError:
+                    continue
+    return None
+
+
+def open_url_in_browser(url: str, config=None) -> str:
+    """根据设置偏好选用指定浏览器（或系统默认）打开 URL，返回实际使用的浏览器名称。"""
+    preset = "system"
+    custom_path = ""
+    if config and hasattr(config, "get"):
+        preset = str(config.get("preferred_browser", "system") or "system").strip().lower()
+        custom_path = str(config.get("custom_browser_path", "") or "").strip()
+
+    exe = _find_browser_executable(preset, custom_path)
+    if exe:
+        try:
+            subprocess.Popen([exe, url])
+            if preset == "custom":
+                return Path(exe).stem
+            return BROWSER_PRESETS.get(preset, (Path(exe).stem,))[0]
+        except OSError:
+            pass
+
+    webbrowser.open(url)
+    return "默认浏览器"
 
 
 BUILTIN_APP_ALIASES = {
@@ -121,10 +241,11 @@ def open_app(name: str, ctx=None) -> str:
 
     try:
         if target.startswith(("http://", "https://")):
-            webbrowser.open(target)
+            used_browser = open_url_in_browser(target, cfg)
+            return f"好嘞，已通过「{used_browser}」为你打开「{raw_name}」啦！"
         else:
             os.startfile(target)
-        return f"好嘞，已经为你打开「{raw_name}」啦！"
+            return f"好嘞，已经为你打开「{raw_name}」啦！"
     except OSError:
         shortcut = _find_shortcut_match(raw_name)
         if shortcut and shortcut != target:
@@ -162,7 +283,7 @@ SEARCH_ENGINES = {
     category="网络",
     emotion="excited",
 )
-def open_url(target: str, engine: str = "bing", ctx=None) -> str:
+def open_url(target: str, engine: str = "", ctx=None) -> str:
     raw = (target or "").strip()
     if not raw:
         return "要打开什么网址，或者想让我帮你搜点什么呀？"
@@ -171,19 +292,26 @@ def open_url(target: str, engine: str = "bing", ctx=None) -> str:
     if low.startswith(("javascript:", "file:", "vbscript:")):
         return "为了电脑安全，只支持打开 http/https 网页链接哦。"
 
+    cfg = ctx.get("config") if isinstance(ctx, dict) else None
+
     if low.startswith(("http://", "https://")):
         url = raw
-        msg = f"已在浏览器为你打开：{raw}"
+        used_browser = open_url_in_browser(url, cfg)
+        msg = f"已在「{used_browser}」为你打开：{raw}"
     elif "." in raw and " " not in raw and not raw.endswith("."):
         url = f"https://{raw}"
-        msg = f"已在浏览器为你打开：{url}"
+        used_browser = open_url_in_browser(url, cfg)
+        msg = f"已在「{used_browser}」为你打开：{url}"
     else:
-        eng_key = (engine or "bing").strip().lower()
+        default_eng = str(cfg.get("default_search_engine", "bing") or "bing") if cfg and hasattr(cfg, "get") else "bing"
+        eng_key = (engine or default_eng).strip().lower()
+        if eng_key not in SEARCH_ENGINES:
+            eng_key = default_eng if default_eng in SEARCH_ENGINES else "bing"
         tpl = SEARCH_ENGINES.get(eng_key, SEARCH_ENGINES["bing"])
         url = tpl.format(q=urllib.parse.quote(raw))
-        msg = f"已在 {eng_key} 为你搜索「{raw}」~"
+        used_browser = open_url_in_browser(url, cfg)
+        msg = f"已在「{used_browser}」用 {eng_key} 为你搜索「{raw}」~"
 
-    webbrowser.open(url)
     return msg
 
 

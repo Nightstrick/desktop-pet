@@ -38,6 +38,8 @@ SHIRONE_FILENAME_MAP = {
     "23_action_read_book_transparent": "read_book",
     "24_action_peekaboo_transparent": "peekaboo",
     "25_move_run_transparent": "run",
+    "26_emotion_thinking_ponder_transparent": "thinking_ponder",
+    "27_emotion_thinking_muse_transparent": "thinking_muse",
 }
 
 IGNORED_STEMS = {"19_action_wave_transparent"}
@@ -54,6 +56,8 @@ DEFAULT_ANIM_META = {
     "surprised": {"loop": False, "next": "idle"},
     "sad": {"loop": False, "next": "idle"},
     "thinking": {"loop": True, "next": None},
+    "thinking_ponder": {"loop": True, "next": None},
+    "thinking_muse": {"loop": True, "next": None},
     "smug": {"loop": False, "next": "idle"},
     "excited": {"loop": False, "next": "idle"},
     "speaking": {"loop": True, "next": None},

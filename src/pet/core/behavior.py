@@ -143,6 +143,7 @@ _AMBIENT_ACTIONS: list[tuple[PetState, str]] = [
     (PetState.CODING, ""),
     (PetState.MUSIC, ""),
     (PetState.PEEKABOO, ""),
+    (PetState.THINKING_MUSE, ""),
     (PetState.SMUG, ""),
     (PetState.EXCITED, ""),
     (PetState.WAVE, ""),
@@ -161,11 +162,23 @@ _POKE_REACTIONS: list[tuple[PetState, str]] = [
     (PetState.SURPRISED, "哇！吓了真白一跳呢~"),
 ]
 
+_DAILY_COMPANION_STATES = {
+    PetState.EAT,
+    PetState.DRINK_TEA,
+    PetState.READ_BOOK,
+    PetState.MUSIC,
+    PetState.CODING,
+    PetState.STRETCH,
+    PetState.PEEKABOO,
+    PetState.CURIOUS,
+    PetState.THINKING_MUSE,
+}
+
 _AMBIENT_INTERVALS = {
     "off": (999999, 999999),
-    "low": (75, 125),
-    "medium": (28, 52),
-    "high": (14, 24),
+    "low": (40, 70),
+    "medium": (14, 26),
+    "high": (7, 14),
 }
 
 
@@ -218,7 +231,7 @@ class BehaviorManager(QObject):
         self._wander_speed = 2.5
 
         self._check_timer = QTimer(self)
-        self._check_timer.setInterval(3000)
+        self._check_timer.setInterval(2000)
         self._check_timer.timeout.connect(self._on_check)
 
         self._sense_timer = QTimer(self)
@@ -230,7 +243,7 @@ class BehaviorManager(QObject):
         self._wander_timer.timeout.connect(self._step_wander)
 
     def _pick_ambient_delay(self) -> float:
-        lo, hi = _AMBIENT_INTERVALS.get(self.ambient_level, (28, 52))
+        lo, hi = _AMBIENT_INTERVALS.get(self.ambient_level, (14, 26))
         return random.uniform(lo, hi)
 
     def apply_config(self, config):
@@ -250,7 +263,10 @@ class BehaviorManager(QObject):
         now = time.monotonic()
         self._last_active_ts = now
         self._last_break_ts = now
-        self._next_ambient_ts = now + self._pick_ambient_delay()
+        if self.ambient_level == "off":
+            self._next_ambient_ts = now + self._pick_ambient_delay()
+        else:
+            self._next_ambient_ts = now + random.uniform(7.0, 14.0)
         self._prev_input_tick = _get_last_input_tick()
         self._prev_cursor_pos = _get_cursor_pos()
         self._check_timer.start()
@@ -433,6 +449,8 @@ class BehaviorManager(QObject):
                 age = now - last_t
                 w = 2.1 if age >= 180.0 else (1.3 if age >= 60.0 else 0.35)
 
+            w *= 1.6 if st in _DAILY_COMPANION_STATES else 0.85
+
             if 7 <= hour <= 10 and st in (PetState.WAVE, PetState.STRETCH, PetState.DRINK_TEA):
                 w *= 1.5
             elif 11 <= hour <= 13 and st in (PetState.EAT, PetState.DRINK_TEA):
@@ -466,7 +484,15 @@ class BehaviorManager(QObject):
             self._coding_active = False
             if was_coding:
                 self._coding_cooldown_until = now + 18.0
-            if self.state.state not in (PetState.IDLE, PetState.DRAG, PetState.SLEEP, PetState.SLEEPY, PetState.THINKING):
+            if self.state.state not in (
+                PetState.IDLE,
+                PetState.DRAG,
+                PetState.SLEEP,
+                PetState.SLEEPY,
+                PetState.THINKING,
+                PetState.THINKING_PONDER,
+                PetState.THINKING_MUSE,
+            ):
                 if was_coding and random.random() < 0.35:
                     if not self.state.to(PetState.STRETCH):
                         self.state.to(PetState.IDLE)
@@ -494,7 +520,7 @@ class BehaviorManager(QObject):
             and not self._wandering
         ):
             self._next_ambient_ts = now + self._pick_ambient_delay()
-            if self.auto_wander and not self.lock_position and random.random() < 0.35:
+            if self.auto_wander and not self.lock_position and random.random() < 0.22:
                 if self._start_wander():
                     return
 

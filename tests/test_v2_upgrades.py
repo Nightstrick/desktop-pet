@@ -39,9 +39,9 @@ def _ensure_qapp():
 
 
 class TestAnimationsAndLRU(unittest.TestCase):
-    def test_all_24_states_in_manifest_and_meta(self):
+    def test_all_26_states_in_manifest_and_meta(self):
         manifest = json.loads(Path(MANIFEST).read_text(encoding="utf-8"))
-        self.assertEqual(len(PetState), 24)
+        self.assertEqual(len(PetState), 26)
         for st in PetState:
             self.assertIn(st, STATE_META)
             self.assertIn(st.value, manifest, f"animations.json 缺少状态 {st.value}")
@@ -51,6 +51,8 @@ class TestAnimationsAndLRU(unittest.TestCase):
         self.assertTrue(sm.to(PetState.SLEEPY))
         self.assertTrue(sm.to(PetState.SLEEP))
         self.assertFalse(sm.to(PetState.HAPPY))
+        self.assertTrue(sm.to(PetState.THINKING_PONDER))
+        self.assertTrue(sm.to(PetState.THINKING_MUSE))
         self.assertTrue(sm.force_to(PetState.CODING))
         self.assertEqual(sm.state, PetState.CODING)
 
@@ -61,11 +63,12 @@ class TestAnimationsAndLRU(unittest.TestCase):
         self.assertIn("idle", am._cache)
         self.assertLessEqual(len(am._cache), 3)
 
-        thumb = am.get_preview_pixmap("wave", size=48)
-        self.assertIsNotNone(thumb)
-        self.assertFalse(thumb.isNull())
-        self.assertEqual(thumb.devicePixelRatio(), 2.0)
-        self.assertLessEqual(thumb.width() / thumb.devicePixelRatio(), 48)
+        for st_name in ("wave", "thinking_ponder", "thinking_muse"):
+            thumb = am.get_preview_pixmap(st_name, size=48)
+            self.assertIsNotNone(thumb)
+            self.assertFalse(thumb.isNull())
+            self.assertEqual(thumb.devicePixelRatio(), 2.0)
+            self.assertLessEqual(thumb.width() / thumb.devicePixelRatio(), 48)
 
 
 class TestServicesV2(unittest.TestCase):
@@ -268,7 +271,7 @@ class TestUIOffscreenSmoke(unittest.TestCase):
             for idx in range(5):
                 dlg.switch_tab(idx)
             dlg._filter_theater_cards("情绪反应")
-            self.assertEqual(len([c for c in dlg._action_cards if not c.isHidden()]), 8)
+            self.assertEqual(len([c for c in dlg._action_cards if not c.isHidden()]), 10)
             dlg._select_theme("midnight")
             collected = dlg._collect_settings()
             self.assertEqual(collected["theme"], "midnight")
@@ -390,6 +393,63 @@ class TestV21SearchLinksParserAndSensing(unittest.TestCase):
             beh._last_played_at[st] = now + step * 35.0
             picked.add(st)
         self.assertGreaterEqual(len(picked), 7)
+
+    def test_settings_save_keeps_app_alive_and_browser_prefs(self):
+        app = _ensure_qapp()
+        app.setQuitOnLastWindowClosed(False)
+        self.assertFalse(app.quitOnLastWindowClosed())
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Config(Path(td) / "pet_config.json")
+            am = AssetManager(max_cached_clips=2)
+            am.preload(["idle"])
+            applied_calls = []
+
+            dlg = SettingsDialog(
+                config=cfg,
+                asset_manager=am,
+                on_applied=lambda: applied_calls.append(True),
+            )
+            idx_baidu = dlg.cmb_search_engine.findData("baidu")
+            dlg.cmb_search_engine.setCurrentIndex(idx_baidu)
+            idx_custom = dlg.cmb_browser.findData("custom")
+            dlg.cmb_browser.setCurrentIndex(idx_custom)
+            fake_exe = Path(td) / "my_browser.exe"
+            fake_exe.write_text("stub", encoding="utf-8")
+            dlg.ed_custom_browser.setText(str(fake_exe))
+
+            collected = dlg._collect_settings()
+            self.assertEqual(collected["default_search_engine"], "baidu")
+            self.assertEqual(collected["preferred_browser"], "custom")
+            self.assertEqual(collected["custom_browser_path"], str(fake_exe))
+
+            dlg._on_save_clicked()
+            self.assertEqual(len(applied_calls), 1)
+
+            with patch("subprocess.Popen") as mock_popen:
+                r = execute("open_url", {"target": "桌面宠物"}, ctx={"config": cfg})
+                self.assertTrue(r.ok)
+                self.assertIn("baidu", r.message)
+                mock_popen.assert_called_once()
+                args = mock_popen.call_args[0][0]
+                self.assertEqual(args[0], str(fake_exe))
+                self.assertIn("baidu.com/s?wd=", args[1])
+
+            cfg.set("preferred_browser", "edge")
+            with patch("pet.skills.builtin.system._find_browser_executable", return_value=r"C:\Edge\msedge.exe"), \
+                 patch("subprocess.Popen") as mock_popen2:
+                r_app = execute("open_app", {"name": "浏览器"}, ctx={"config": cfg})
+                self.assertTrue(r_app.ok)
+                self.assertIn("Microsoft Edge", r_app.message)
+                mock_popen2.assert_called_once_with([r"C:\Edge\msedge.exe", "https://www.bing.com"])
+
+            dlg.close()
+
+        beh = BehaviorManager(StateMachine(PetState.IDLE), ambient_level="medium")
+        for _ in range(10):
+            d = beh._pick_ambient_delay()
+            self.assertGreaterEqual(d, 14.0)
+            self.assertLessEqual(d, 26.0)
 
 
 if __name__ == "__main__":

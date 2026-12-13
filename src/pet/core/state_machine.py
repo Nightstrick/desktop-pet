@@ -6,7 +6,7 @@ from pet.core.logging import log
 
 
 class PetState(Enum):
-    """桌宠全部 24 套动作状态（另有 walk/run 水平镜像朝右共 26 种视觉表现）。"""
+    """桌宠全部 26 套动作状态（另有 walk/run 水平镜像朝右共 28 种视觉表现）。"""
 
     # 待机与休息
     IDLE = "idle"
@@ -21,6 +21,8 @@ class PetState(Enum):
     SURPRISED = "surprised"
     SAD = "sad"
     THINKING = "thinking"
+    THINKING_PONDER = "thinking_ponder"
+    THINKING_MUSE = "thinking_muse"
     SMUG = "smug"
     EXCITED = "excited"
 
@@ -54,6 +56,8 @@ STATE_META: dict[PetState, dict] = {
     PetState.SURPRISED: {"label": "惊讶一跳", "category": "情绪反应", "emoji": "😲", "loop": False, "duration_ms": 6000},
     PetState.SAD: {"label": "委屈失落", "category": "情绪反应", "emoji": "🥺", "loop": False, "duration_ms": 6000},
     PetState.THINKING: {"label": "托腮思考", "category": "情绪反应", "emoji": "🤔", "loop": True, "duration_ms": 15000},
+    PetState.THINKING_PONDER: {"label": "抱臂沉思", "category": "情绪反应", "emoji": "🧐", "loop": True, "duration_ms": 15000},
+    PetState.THINKING_MUSE: {"label": "背手望天", "category": "情绪反应", "emoji": "💭", "loop": True, "duration_ms": 15000},
     PetState.SMUG: {"label": "得意叉腰", "category": "情绪反应", "emoji": "😏", "loop": False, "duration_ms": 6000},
     PetState.EXCITED: {"label": "兴奋期待", "category": "情绪反应", "emoji": "✨", "loop": False, "duration_ms": 6000},
 
@@ -91,6 +95,8 @@ for _st in _ALL_STATES:
             PetState.SURPRISED,
             PetState.DRAG,
             PetState.THINKING,
+            PetState.THINKING_PONDER,
+            PetState.THINKING_MUSE,
             PetState.SPEAKING,
         }
     elif _st == PetState.SLEEPY:
@@ -99,6 +105,8 @@ for _st in _ALL_STATES:
             PetState.IDLE,
             PetState.DRAG,
             PetState.THINKING,
+            PetState.THINKING_PONDER,
+            PetState.THINKING_MUSE,
             PetState.SPEAKING,
             PetState.STRETCH,
         }

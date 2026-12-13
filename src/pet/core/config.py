@@ -38,6 +38,9 @@ DEFAULTS = {
     # 技能与快捷
     "disabled_skills": [],
     "allow_shell_skill": True,
+    "preferred_browser": "system",
+    "custom_browser_path": "",
+    "default_search_engine": "bing",
     "custom_apps": {},
     "extra_search_dirs": [],
     "global_hotkey": "Alt+Space",
