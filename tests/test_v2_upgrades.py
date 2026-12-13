@@ -23,6 +23,7 @@ from pet.services.notes_service import NotesService
 from pet.services.timer_service import TimerService
 from pet.skills.base import REGISTRY, execute, skill_list_text
 from pet.skills.builtin.files import _search_in_roots
+from pet.skills.builtin.system import _find_shortcut_match
 from pet.ui.bubble import Bubble, ConfirmBubble
 from pet.ui.chat_input import ChatHistoryPopup, ChatInputBar
 from pet.ui.path_links import make_path_token, open_path_in_explorer, render_rich_html, strip_path_links
@@ -450,6 +451,37 @@ class TestV21SearchLinksParserAndSensing(unittest.TestCase):
             d = beh._pick_ambient_delay()
             self.assertGreaterEqual(d, 14.0)
             self.assertLessEqual(d, 26.0)
+
+    def test_open_app_unknown_does_not_hang_on_deep_desktop_tree(self):
+        import time
+
+        with tempfile.TemporaryDirectory() as td:
+            desktop = Path(td)
+            tool_dir = desktop / "工具"
+            tool_dir.mkdir()
+            lnk = tool_dir / "MyTool.lnk"
+            lnk.write_text("stub", encoding="utf-8")
+
+            deep_dir = desktop / "Agent" / "a" / "b" / "c" / "d"
+            deep_dir.mkdir(parents=True)
+            for i in range(2000):
+                (deep_dir / f"dummy_{i}.txt").write_text("x", encoding="utf-8")
+
+            t0 = time.monotonic()
+            found = _find_shortcut_match("mytool", roots=[(desktop, 2)])
+            self.assertEqual(found, str(lnk))
+
+            miss = _find_shortcut_match("dsh", roots=[(desktop, 2)])
+            elapsed = time.monotonic() - t0
+            self.assertIsNone(miss)
+            self.assertLess(elapsed, 0.5)
+
+        with patch("pet.skills.builtin.system._find_shortcut_match", return_value=None) as mock_sc, \
+             patch("os.startfile", side_effect=FileNotFoundError("not found")):
+            res = execute("open_app", {"name": "dsh"})
+            self.assertTrue(res.ok)
+            self.assertIn("没能直接找到", res.message)
+            self.assertEqual(mock_sc.call_count, 1)
 
 
 if __name__ == "__main__":

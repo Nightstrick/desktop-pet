@@ -1,10 +1,12 @@
 """系统与常用操作技能 —— 查时间、智能启动软件/开始菜单扫描、打开网页搜索、截图、锁屏与电源控制。"""
+from collections import deque
 import ctypes
 import datetime
 import os
 from pathlib import Path
 import shutil
 import subprocess
+import time
 import urllib.parse
 import webbrowser
 try:
@@ -172,23 +174,84 @@ BUILTIN_APP_ALIASES = {
 }
 
 
-def _find_shortcut_match(query: str) -> str | None:
-    """在开始菜单与桌面快捷方式中按关键词模糊查找软件。"""
+_SHORTCUT_SKIP_DIRS = {
+    "node_modules",
+    "__pycache__",
+    ".venv",
+    "venv",
+    ".git",
+    "$recycle.bin",
+    "system volume information",
+}
+
+
+def _find_shortcut_match(
+    query: str,
+    max_entries: int = 2500,
+    max_seconds: float = 1.2,
+    roots: list[tuple[Path, int]] | None = None,
+) -> str | None:
+    """用受限深度的 BFS（带条目数与耗时上限）在开始菜单和桌面快捷方式中按关键词查找软件。"""
     q = query.strip().lower()
     if not q:
         return None
-    dirs = [
-        Path(os.getenv("APPDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs",
-        Path(os.getenv("PROGRAMDATA", r"C:\ProgramData")) / "Microsoft" / "Windows" / "Start Menu" / "Programs",
-        Path.home() / "Desktop",
+
+    search_roots = roots if roots is not None else [
+        (Path(os.getenv("APPDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs", 3),
+        (Path(os.getenv("PROGRAMDATA", r"C:\ProgramData")) / "Microsoft" / "Windows" / "Start Menu" / "Programs", 3),
+        (Path.home() / "Desktop", 2),
     ]
-    for root in dirs:
-        if not root.exists():
+
+    deadline = time.monotonic() + max_seconds
+    scanned = 0
+    partial_match: str | None = None
+
+    queue: deque[tuple[Path, int, int]] = deque()
+    seen_dirs: set[str] = set()
+    for root, max_depth in search_roots:
+        try:
+            if not root.exists() or not root.is_dir():
+                continue
+            key = str(root.resolve()).lower()
+        except OSError:
             continue
-        for p in root.rglob("*.lnk"):
-            if q in p.stem.lower():
-                return str(p)
-    return None
+        if key not in seen_dirs:
+            seen_dirs.add(key)
+            queue.append((root, 0, max_depth))
+
+    while queue:
+        if time.monotonic() >= deadline or scanned >= max_entries:
+            break
+        cur_dir, depth, max_depth = queue.popleft()
+        try:
+            with os.scandir(cur_dir) as it:
+                for entry in it:
+                    name = entry.name
+                    low_name = name.lower()
+                    if name.startswith(".") or low_name in _SHORTCUT_SKIP_DIRS:
+                        continue
+                    scanned += 1
+                    try:
+                        is_dir = entry.is_dir(follow_symlinks=False)
+                    except OSError:
+                        is_dir = False
+
+                    if is_dir:
+                        if depth < max_depth:
+                            queue.append((Path(entry.path), depth + 1, max_depth))
+                    elif low_name.endswith((".lnk", ".url")):
+                        stem_low = Path(name).stem.lower()
+                        if stem_low == q:
+                            return entry.path
+                        if partial_match is None and q in stem_low:
+                            partial_match = entry.path
+
+                    if scanned >= max_entries or (scanned % 100 == 0 and time.monotonic() >= deadline):
+                        return partial_match
+        except OSError:
+            continue
+
+    return partial_match
 
 
 @skill("get_time", "获取当前准确的日期与时间", {}, category="系统", emotion="speaking")
@@ -236,7 +299,9 @@ def open_app(name: str, ctx=None) -> str:
         if which_path:
             target = which_path
 
+    shortcut_searched = False
     if target is None:
+        shortcut_searched = True
         target = _find_shortcut_match(raw_name) or raw_name
 
     try:
@@ -247,7 +312,7 @@ def open_app(name: str, ctx=None) -> str:
             os.startfile(target)
             return f"好嘞，已经为你打开「{raw_name}」啦！"
     except OSError:
-        shortcut = _find_shortcut_match(raw_name)
+        shortcut = None if shortcut_searched else _find_shortcut_match(raw_name)
         if shortcut and shortcut != target:
             try:
                 os.startfile(shortcut)
