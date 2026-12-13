@@ -167,11 +167,21 @@ _DAILY_COMPANION_STATES = {
     PetState.DRINK_TEA,
     PetState.READ_BOOK,
     PetState.MUSIC,
-    PetState.CODING,
     PetState.STRETCH,
     PetState.PEEKABOO,
     PetState.CURIOUS,
+}
+
+_INTERRUPTIBLE_FOR_CODING = {
+    PetState.IDLE,
+    PetState.CURIOUS,
+    PetState.READ_BOOK,
+    PetState.MUSIC,
     PetState.THINKING_MUSE,
+    PetState.EAT,
+    PetState.DRINK_TEA,
+    PetState.STRETCH,
+    PetState.PEEKABOO,
 }
 
 _AMBIENT_INTERVALS = {
@@ -194,6 +204,7 @@ class BehaviorManager(QObject):
         ambient_level: str = "medium",
         lock_position: bool = False,
         context_sensing: bool = True,
+        state_change_bubble: bool = True,
         window=None,
         parent=None,
     ):
@@ -206,12 +217,14 @@ class BehaviorManager(QObject):
         self.ambient_level = ambient_level if ambient_level in _AMBIENT_INTERVALS else "medium"
         self.lock_position = bool(lock_position)
         self.context_sensing = bool(context_sensing)
+        self.state_change_bubble = bool(state_change_bubble)
 
         now = time.monotonic()
         self._last_active_ts = now
         self._last_break_ts = now
         self._next_ambient_ts = now + self._pick_ambient_delay()
         self._loop_action_until = 0.0
+        self._ambient_loop_state: PetState | None = None
         self._last_ambient_state: PetState | None = None
         self._last_played_at: dict[PetState, float] = {}
         self._click_times: list[float] = []
@@ -221,9 +234,11 @@ class BehaviorManager(QObject):
         self._prev_input_tick: int | None = _get_last_input_tick()
         self._prev_cursor_pos: tuple[int, int] | None = _get_cursor_pos()
         self._typing_streak = 0
+        self._last_typing_ts = 0.0
         self._coding_active = False
         self._coding_started_at = 0.0
         self._coding_cooldown_until = 0.0
+        self._coding_idle_break_sec = 3.0
 
         # 巡逻控制变量
         self._wandering = False
@@ -235,7 +250,7 @@ class BehaviorManager(QObject):
         self._check_timer.timeout.connect(self._on_check)
 
         self._sense_timer = QTimer(self)
-        self._sense_timer.setInterval(1500)
+        self._sense_timer.setInterval(500)
         self._sense_timer.timeout.connect(self._on_sense_tick)
 
         self._wander_timer = QTimer(self)
@@ -255,6 +270,7 @@ class BehaviorManager(QObject):
         self.ambient_level = lvl if lvl in _AMBIENT_INTERVALS else "medium"
         self.lock_position = bool(config.get("lock_position", False))
         self.context_sensing = bool(config.get("context_sensing", True))
+        self.state_change_bubble = bool(config.get("state_change_bubble", True))
         if not self.auto_wander or self.lock_position:
             self.stop_wander(restore_idle=False)
         self._next_ambient_ts = time.monotonic() + self._pick_ambient_delay()
@@ -284,7 +300,9 @@ class BehaviorManager(QObject):
         now = time.monotonic()
         self._last_active_ts = now
         self._loop_action_until = 0.0
+        self._ambient_loop_state = None
         self._coding_active = False
+        self._typing_streak = 0
         self._next_ambient_ts = now + self._pick_ambient_delay()
         if self._wandering:
             self.stop_wander(restore_idle=False)
@@ -379,7 +397,7 @@ class BehaviorManager(QObject):
         bus.emit(EVENT_MOVED)
 
     def _on_sense_tick(self):
-        """1.5 秒级隐私安全键鼠活跃感知：连续敲键盘时自动进入陪写代码（coding）动画。"""
+        """500ms 级隐私安全键鼠活跃感知：快速响应敲键盘进 coding，3 秒无输入及时打断回 IDLE。"""
         if not self.context_sensing or self.ambient_level == "off":
             return
 
@@ -395,8 +413,8 @@ class BehaviorManager(QObject):
         cursor_still = (
             cur_pos is not None
             and self._prev_cursor_pos is not None
-            and abs(cur_pos[0] - self._prev_cursor_pos[0]) <= 6
-            and abs(cur_pos[1] - self._prev_cursor_pos[1]) <= 6
+            and abs(cur_pos[0] - self._prev_cursor_pos[0]) <= 8
+            and abs(cur_pos[1] - self._prev_cursor_pos[1]) <= 8
         )
         self._prev_input_tick = cur_tick
         self._prev_cursor_pos = cur_pos
@@ -405,33 +423,49 @@ class BehaviorManager(QObject):
         typing_detected = tick_changed and (cursor_still or app_kind == "code")
 
         if typing_detected:
+            self._last_typing_ts = now
             self._typing_streak = min(10, self._typing_streak + 1)
             self._last_active_ts = now
         else:
             self._typing_streak = max(0, self._typing_streak - 1)
 
-        if self._typing_streak >= 2:
-            if (
-                self.state.state == PetState.IDLE
-                and now >= self._coding_cooldown_until
-                and not self._wandering
-            ):
-                if self.state.to(PetState.CODING):
-                    self._coding_active = True
-                    self._coding_started_at = now
-                    self._loop_action_until = now + 10.0
-                    self._last_ambient_state = PetState.CODING
-                    self._last_played_at[PetState.CODING] = now
-                    log.info("感知到连续键盘输入，真白切换至陪写代码（coding）")
-            elif self._coding_active and self.state.state == PetState.CODING:
-                if now - self._coding_started_at < 45.0:
-                    self._loop_action_until = now + 9.0
-                else:
-                    self._coding_active = False
-                    self._coding_cooldown_until = now + 25.0
-                    self._loop_action_until = 0.0
+        if (
+            self._typing_streak >= 2
+            and not self._coding_active
+            and self.state.state in _INTERRUPTIBLE_FOR_CODING
+            and now >= self._coding_cooldown_until
+            and not self._wandering
+        ):
+            if self.state.to(PetState.CODING):
+                self._coding_active = True
+                self._coding_started_at = now
+                self._ambient_loop_state = None
+                self._loop_action_until = 0.0
+                self._last_ambient_state = PetState.CODING
+                self._last_played_at[PetState.CODING] = now
+                log.info("感知到连续键盘输入，真白切换至陪写代码（coding）")
+                return
+
+        if self._coding_active:
+            if self.state.state != PetState.CODING:
+                self._coding_active = False
+            elif now - self._last_typing_ts >= self._coding_idle_break_sec:
+                self._coding_active = False
+                self._typing_streak = 0
+                self._coding_cooldown_until = now + 3.0
+                if now - self._coding_started_at >= 25.0 and random.random() < 0.35:
                     if not self.state.to(PetState.STRETCH):
                         self.state.to(PetState.IDLE)
+                else:
+                    self.state.to(PetState.IDLE)
+                self._next_ambient_ts = now + self._pick_ambient_delay()
+                log.info("键盘停顿超过 %.1f 秒，及时退出 coding 返回待机", self._coding_idle_break_sec)
+            elif now - self._coding_started_at >= 60.0:
+                self._coding_active = False
+                self._typing_streak = 0
+                self._coding_cooldown_until = now + 10.0
+                if not self.state.to(PetState.STRETCH):
+                    self.state.to(PetState.IDLE)
 
     def _pick_weighted_ambient(self, now: float, app_kind: str = "other") -> tuple[PetState, str]:
         """基于久未播放时间、昼夜时段和当前前台窗口，均衡抽取下一步陪伴动作。"""
@@ -449,13 +483,21 @@ class BehaviorManager(QObject):
                 age = now - last_t
                 w = 2.1 if age >= 180.0 else (1.3 if age >= 60.0 else 0.35)
 
-            w *= 1.6 if st in _DAILY_COMPANION_STATES else 0.85
+            if st in _DAILY_COMPANION_STATES:
+                w *= 1.6
+            elif st == PetState.CODING:
+                # 敲代码动作主要由真实键盘输入触发，纯粹发呆待机时大幅降低频率
+                w *= 0.15 if self.context_sensing else 0.4
+            elif st == PetState.THINKING_MUSE:
+                w *= 0.65
+            else:
+                w *= 0.85
 
             if 7 <= hour <= 10 and st in (PetState.WAVE, PetState.STRETCH, PetState.DRINK_TEA):
                 w *= 1.5
             elif 11 <= hour <= 13 and st in (PetState.EAT, PetState.DRINK_TEA):
                 w *= 1.6
-            elif 14 <= hour <= 18 and st in (PetState.CODING, PetState.READ_BOOK, PetState.STRETCH, PetState.CURIOUS):
+            elif 14 <= hour <= 18 and st in (PetState.READ_BOOK, PetState.STRETCH, PetState.CURIOUS):
                 w *= 1.4
             elif 19 <= hour <= 22 and st in (PetState.MUSIC, PetState.EAT, PetState.PEEKABOO, PetState.SMUG, PetState.EXCITED):
                 w *= 1.4
@@ -467,37 +509,23 @@ class BehaviorManager(QObject):
                     w *= 3.0
                 elif app_kind == "read" and st in (PetState.READ_BOOK, PetState.DRINK_TEA):
                     w *= 2.4
-                elif app_kind == "code" and st in (PetState.CODING, PetState.CURIOUS):
-                    w *= 2.2
+                elif app_kind == "code" and st == PetState.CURIOUS:
+                    w *= 1.8
 
-            weights.append(max(0.1, w))
+            weights.append(max(0.05, w))
 
         return random.choices(pool, weights=weights, k=1)[0]
 
     def _on_check(self):
         now = time.monotonic()
 
-        # 1. 循环类日常动作超时自动回归 IDLE（或陪写代码结束伸个懒腰）
+        # 1. 循环类日常动作超时自动回归 IDLE（只结束我们发起的日常循环态，不打断 AI 思考或拖拽）
         if self._loop_action_until > 0 and now >= self._loop_action_until:
+            expected_loop = self._ambient_loop_state
             self._loop_action_until = 0.0
-            was_coding = self._coding_active
-            self._coding_active = False
-            if was_coding:
-                self._coding_cooldown_until = now + 18.0
-            if self.state.state not in (
-                PetState.IDLE,
-                PetState.DRAG,
-                PetState.SLEEP,
-                PetState.SLEEPY,
-                PetState.THINKING,
-                PetState.THINKING_PONDER,
-                PetState.THINKING_MUSE,
-            ):
-                if was_coding and random.random() < 0.35:
-                    if not self.state.to(PetState.STRETCH):
-                        self.state.to(PetState.IDLE)
-                else:
-                    self.state.to(PetState.IDLE)
+            self._ambient_loop_state = None
+            if expected_loop is not None and self.state.state == expected_loop:
+                self.state.to(PetState.IDLE)
                 self._next_ambient_ts = now + self._pick_ambient_delay()
 
         # 2. 空闲太久 -> 先打哈欠犯困 (sleepy)，播完 8 秒自动进深睡 (sleep)
@@ -509,7 +537,8 @@ class BehaviorManager(QObject):
         ):
             if self.state.to(PetState.SLEEPY):
                 log.info("桌宠空闲超时，先犯困打哈欠后进入深睡")
-                bus.emit(EVENT_SKILL_RESULT, text="🥱 有点困啦，主人忙完记得叫醒我哦~")
+                if self.state_change_bubble:
+                    bus.emit(EVENT_SKILL_RESULT, text="🥱 有点困啦，主人忙完记得叫醒我哦~")
                 return
 
         # 3. 空闲日常生态：随机巡逻走动或按权重轮换做一个陪伴小动作
@@ -531,8 +560,11 @@ class BehaviorManager(QObject):
                 self._last_played_at[st] = now
                 meta = STATE_META.get(st, {})
                 if meta.get("loop"):
-                    self._loop_action_until = now + random.uniform(11.0, 17.0)
-                if text and random.random() < 0.45:
+                    self._ambient_loop_state = st
+                    self._loop_action_until = now + random.uniform(10.0, 15.0)
+                else:
+                    self._ambient_loop_state = None
+                if self.state_change_bubble and text and random.random() < 0.45:
                     bus.emit(EVENT_SKILL_RESULT, text=text)
 
         # 4. 久坐休息提醒（break_minutes 设为 0 可关闭）

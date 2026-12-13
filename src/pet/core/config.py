@@ -21,8 +21,11 @@ DEFAULTS = {
     "auto_wander": True,
     "ambient_level": "medium",      # off / low / medium / high
     "context_sensing": True,        # 敲键盘陪写代码 / 前台场景联动
+    "state_change_bubble": True,    # 切换日常/互动状态时是否主动弹气泡
     "idle_to_sleep_seconds": 180,
     "break_minutes": 45,
+    "notes_sort_desc": True,        # 待办默认最新在前（倒序）
+    "todo_remind_minutes": 0,       # 周期汇总提醒未完成待办间隔（0=仅按单条提醒时间）
     # AI 大脑与人设
     "llm_provider": "ollama",       # ollama / api / offline
     "llm_model": "qwen2.5:3b",

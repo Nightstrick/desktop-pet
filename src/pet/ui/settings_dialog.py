@@ -641,6 +641,11 @@ class SettingsDialog(QDialog):
             "场景与打字感知联动",
             "敲键盘时陪你写代码，听歌或看文档时自动切换对应陪伴动作（绝不记录按键内容）",
         )
+        self.sw_state_bubble = self._add_toggle_row(
+            grp_beh,
+            "切换状态时主动弹气泡",
+            "关闭后日常动作、戳一戳、犯困和剧场点播只切换动作不弹气泡（主动对话与闹钟/待办提醒不受影响）",
+        )
         self.seg_ambient = SegmentedControl(
             [("关闭", "off"), ("低频", "low"), ("适中", "medium"), ("活泼", "high")],
             "medium",
@@ -952,6 +957,48 @@ class SettingsDialog(QDialog):
         l_add.addWidget(self.btn_clear_done)
         grp_notes.add_row(w_add)
 
+        w_rem, l_rem = self._make_row_widget()
+        l_rem.addWidget(QLabel("单条提醒", w_rem))
+        self.cmb_note_remind = QComboBox(w_rem)
+        for rl_txt, rl_val in (
+            ("不设提醒", ""),
+            ("15 分钟后", "+15m"),
+            ("30 分钟后", "+30m"),
+            ("1 小时后", "+1h"),
+            ("自定义时间", "custom"),
+        ):
+            self.cmb_note_remind.addItem(rl_txt, rl_val)
+        self.cmb_note_remind.currentIndexChanged.connect(lambda _i: self._on_note_remind_preset_changed())
+        self.ed_note_remind_time = QLineEdit(w_rem)
+        self.ed_note_remind_time.setPlaceholderText("如 18:30 或 12-15 09:00")
+        self.ed_note_remind_time.setEnabled(False)
+        l_rem.addWidget(self.cmb_note_remind)
+        l_rem.addWidget(self.ed_note_remind_time, 1)
+        grp_notes.add_row(w_rem)
+
+        w_bar, l_bar = self._make_row_widget()
+        l_bar.addWidget(QLabel("显示顺序", w_bar))
+        self.seg_notes_order = SegmentedControl(
+            [("最新在前（倒序）", True), ("最早在前（正序）", False)],
+            True,
+            parent=self,
+        )
+        self.seg_notes_order.changed.connect(lambda _v: self._refresh_notes_ui())
+        self._segments.append(self.seg_notes_order)
+        l_bar.addWidget(self.seg_notes_order)
+        l_bar.addStretch(1)
+        l_bar.addWidget(QLabel("未完成定时汇总", w_bar))
+        self.cmb_todo_remind = QComboBox(w_bar)
+        for tr_txt, tr_mins in (
+            ("仅按单条提醒", 0),
+            ("每 30 分钟", 30),
+            ("每 60 分钟", 60),
+            ("每 120 分钟", 120),
+        ):
+            self.cmb_todo_remind.addItem(tr_txt, tr_mins)
+        l_bar.addWidget(self.cmb_todo_remind)
+        grp_notes.add_row(w_bar)
+
         w_list = QWidget(page)
         self.notes_list_layout = QVBoxLayout(w_list)
         self.notes_list_layout.setContentsMargins(12, 8, 12, 10)
@@ -1020,6 +1067,7 @@ class SettingsDialog(QDialog):
 
         self.sw_wander.setChecked(bool(c.get("auto_wander", True)))
         self.sw_context_sensing.setChecked(bool(c.get("context_sensing", True)))
+        self.sw_state_bubble.setChecked(bool(c.get("state_change_bubble", True)))
         amb = str(c.get("ambient_level", "medium") or "medium")
         self.seg_ambient.setValue(amb if amb in ("off", "low", "medium", "high") else "medium")
 
@@ -1077,6 +1125,11 @@ class SettingsDialog(QDialog):
         dirs = c.get("extra_search_dirs", []) or []
         if isinstance(dirs, list):
             self.ed_extra_dirs.setPlainText("\n".join(str(x) for x in dirs))
+
+        self.seg_notes_order.setValue(bool(c.get("notes_sort_desc", True)))
+        todo_mins = int(c.get("todo_remind_minutes", 0) or 0)
+        idx_tr = self.cmb_todo_remind.findData(todo_mins)
+        self.cmb_todo_remind.setCurrentIndex(idx_tr if idx_tr >= 0 else 0)
 
         self._refresh_notes_ui()
         self._refresh_timers_ui()
@@ -1249,11 +1302,18 @@ class SettingsDialog(QDialog):
             if w is not None:
                 w.deleteLater()
 
+    def _on_note_remind_preset_changed(self):
+        is_custom = self.cmb_note_remind.currentData() == "custom"
+        self.ed_note_remind_time.setEnabled(is_custom)
+        if is_custom:
+            self.ed_note_remind_time.setFocus()
+
     def _refresh_notes_ui(self):
         self._clear_layout(self.notes_list_layout)
         if self.notes is None:
             return
-        items = self.notes.list_notes(include_done=True)
+        desc = bool(self.seg_notes_order.value()) if hasattr(self, "seg_notes_order") else True
+        items = self.notes.list_notes(include_done=True, descending=desc)
         if not items:
             lbl = QLabel("还没有记录任何待办或便签。")
             lbl.setProperty("class", "Muted")
@@ -1279,7 +1339,11 @@ class SettingsDialog(QDialog):
             btn_chk.setIcon(make_icon("check" if done else "circle", t["success"] if done else t["text_muted"], 15))
             btn_chk.clicked.connect(lambda _=False, nid=it["id"]: self._toggle_note(nid))
 
-            txt = QLabel(f"{it['content']}  ·  {it.get('created_at', '')}", row_f)
+            rem_str = str(it.get("remind_at") or "").strip()
+            rem_tag = ""
+            if rem_str:
+                rem_tag = f"  ·  {'已提醒' if it.get('reminded') else '⏰ ' + rem_str}"
+            txt = QLabel(f"{it['content']}  ·  {it.get('created_at', '')}{rem_tag}", row_f)
             txt.setWordWrap(True)
             if done:
                 txt.setStyleSheet(f"color: {t['text_muted']}; text-decoration: line-through;")
@@ -1300,8 +1364,12 @@ class SettingsDialog(QDialog):
         txt = self.ed_new_note.text().strip()
         if not txt or self.notes is None:
             return
-        self.notes.add_note(txt, kind="todo")
+        preset = str(self.cmb_note_remind.currentData() or "")
+        remind_raw = self.ed_note_remind_time.text().strip() if preset == "custom" else preset
+        self.notes.add_note(txt, kind="todo", remind_at=remind_raw)
         self.ed_new_note.clear()
+        self.cmb_note_remind.setCurrentIndex(0)
+        self.ed_note_remind_time.clear()
         self._refresh_notes_ui()
 
     def _toggle_note(self, nid: str):
@@ -1391,9 +1459,12 @@ class SettingsDialog(QDialog):
             "startup_greeting": self.sw_greeting.isChecked(),
             "auto_wander": self.sw_wander.isChecked(),
             "context_sensing": self.sw_context_sensing.isChecked(),
+            "state_change_bubble": self.sw_state_bubble.isChecked(),
             "ambient_level": str(self.seg_ambient.value() or "medium"),
             "idle_to_sleep_seconds": int(self.sld_sleep.value()) * 60,
             "break_minutes": int(self.sld_break.value()),
+            "notes_sort_desc": bool(self.seg_notes_order.value()),
+            "todo_remind_minutes": int(self.cmb_todo_remind.currentData() or 0),
             "llm_provider": self._provider,
             "ollama_host": self.ed_ollama_host.text().strip() or "http://127.0.0.1:11434",
             "llm_base_url": self.ed_api_url.text().strip(),

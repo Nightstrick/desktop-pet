@@ -14,12 +14,13 @@ from pet.agent.agent import Agent, AgentResponse, build_system_prompt
 from pet.agent.llm import OllamaLLM, create_llm
 from pet.agent.parser import parse_tool_call
 from pet.core.asset_manager import AnimationClip, AssetManager
-from pet.core.behavior import BehaviorManager
+from pet.core.behavior import BehaviorManager, _AMBIENT_ACTIONS
 from pet.core.config import Config
+from pet.core.event_bus import bus, EVENT_SKILL_RESULT
 from pet.core.state_machine import PetState, STATE_META, StateMachine
 from pet.paths import MANIFEST
 from pet.services.hotkey_service import parse_hotkey_spec
-from pet.services.notes_service import NotesService
+from pet.services.notes_service import NotesService, parse_remind_time
 from pet.services.timer_service import TimerService
 from pet.skills.base import REGISTRY, execute, skill_list_text
 from pet.skills.builtin.files import _search_in_roots
@@ -482,6 +483,135 @@ class TestV21SearchLinksParserAndSensing(unittest.TestCase):
             self.assertTrue(res.ok)
             self.assertIn("没能直接找到", res.message)
             self.assertEqual(mock_sc.call_count, 1)
+
+    def test_coding_interrupts_promptly_and_idle_frequency_low(self):
+        import time
+
+        _ensure_qapp()
+        sm = StateMachine(PetState.IDLE)
+        beh = BehaviorManager(sm, context_sensing=True, auto_wander=False)
+        self.assertEqual(beh._sense_timer.interval(), 500)
+
+        with patch("pet.core.behavior._get_last_input_tick", side_effect=[2000, 2200, 2200]), \
+             patch("pet.core.behavior._get_cursor_pos", return_value=(400, 400)), \
+             patch("pet.core.behavior._get_foreground_title", return_value="main.py - Visual Studio Code"):
+            beh._prev_input_tick = 1800
+            beh._prev_cursor_pos = (400, 400)
+            beh._on_sense_tick()
+            beh._on_sense_tick()
+            self.assertEqual(sm.state, PetState.CODING)
+            self.assertTrue(beh._coding_active)
+
+            # 模拟键盘停顿 3.1 秒 -> 下一个 500ms 感知 tick 应立即打断回 IDLE
+            beh._last_typing_ts = time.monotonic() - 3.1
+            beh._on_sense_tick()
+            self.assertEqual(sm.state, PetState.IDLE)
+            self.assertFalse(beh._coding_active)
+
+        # 空闲随机抽取时 coding 频率显著低于日常动作
+        coding_hits = 0
+        now = 10000.0
+        for step in range(200):
+            beh._last_played_at.clear()
+            beh._last_ambient_state = None
+            st, _ = beh._pick_weighted_ambient(now + step, app_kind="code")
+            if st == PetState.CODING:
+                coding_hits += 1
+        self.assertLess(coding_hits, 15)
+
+    def test_ambient_thinking_muse_exits_after_loop_timeout(self):
+        import time
+
+        _ensure_qapp()
+        sm = StateMachine(PetState.IDLE)
+        beh = BehaviorManager(sm, auto_wander=False)
+
+        muse_idx = next(i for i, it in enumerate(_AMBIENT_ACTIONS) if it[0] == PetState.THINKING_MUSE)
+        with patch("pet.core.behavior._classify_window_title", return_value="other"), \
+             patch.object(beh, "_pick_weighted_ambient", return_value=_AMBIENT_ACTIONS[muse_idx]):
+            beh._next_ambient_ts = time.monotonic() - 1.0
+            beh._on_check()
+            self.assertEqual(sm.state, PetState.THINKING_MUSE)
+            self.assertEqual(beh._ambient_loop_state, PetState.THINKING_MUSE)
+
+            beh._loop_action_until = time.monotonic() - 0.5
+            beh._on_check()
+            self.assertEqual(sm.state, PetState.IDLE)
+            self.assertIsNone(beh._ambient_loop_state)
+
+        # AI 主动思考态（非日常发起）不应被日常超时逻辑打断
+        beh.notify_activity()
+        sm.to(PetState.THINKING_MUSE)
+        beh._loop_action_until = time.monotonic() - 1.0
+        beh._on_check()
+        self.assertEqual(sm.state, PetState.THINKING_MUSE)
+
+    def test_notes_sort_order_and_reminders(self):
+        import datetime
+
+        ref = datetime.datetime(2026, 12, 14, 10, 0)
+        self.assertEqual(parse_remind_time("+30m", now=ref), "2026-12-14 10:30")
+        self.assertEqual(parse_remind_time("18:30", now=ref), "2026-12-14 18:30")
+        self.assertEqual(parse_remind_time("08:00", now=ref), "2026-12-15 08:00")
+        self.assertEqual(parse_remind_time("2026-12-20 09:15", now=ref), "2026-12-20 09:15")
+
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "notes.json"
+            ns = NotesService(p)
+            ns.add_note("第一条待办", remind_at="2026-12-14 09:00")
+            ns.add_note("第二条待办", remind_at="2026-12-14 23:00")
+
+            desc_items = ns.list_notes(descending=True)
+            asc_items = ns.list_notes(descending=False)
+            self.assertEqual([x["content"] for x in desc_items], ["第二条待办", "第一条待办"])
+            self.assertEqual([x["content"] for x in asc_items], ["第一条待办", "第二条待办"])
+
+            r_list_asc = execute("list_notes", {"order": "asc"}, ctx={"notes": ns})
+            self.assertTrue(r_list_asc.message.index("第一条待办") < r_list_asc.message.index("第二条待办"))
+
+            due = ns.pop_due_reminders(now=datetime.datetime(2026, 12, 14, 12, 0))
+            self.assertEqual([x["content"] for x in due], ["第一条待办"])
+            # 已提醒后不应重复弹出
+            self.assertEqual(ns.pop_due_reminders(now=datetime.datetime(2026, 12, 14, 12, 5)), [])
+
+            _ensure_qapp()
+            cfg = Config(Path(td) / "cfg.json")
+            am = AssetManager(max_cached_clips=2)
+            am.preload(["idle"])
+            dlg = SettingsDialog(config=cfg, asset_manager=am, notes_service=ns)
+            dlg.seg_notes_order.setValue(False)
+            dlg.sw_state_bubble.setChecked(False)
+            idx30 = dlg.cmb_todo_remind.findData(30)
+            dlg.cmb_todo_remind.setCurrentIndex(idx30)
+            collected = dlg._collect_settings()
+            self.assertFalse(collected["notes_sort_desc"])
+            self.assertFalse(collected["state_change_bubble"])
+            self.assertEqual(collected["todo_remind_minutes"], 30)
+            dlg.close()
+
+    def test_state_change_bubble_toggle_suppresses_passive_bubbles(self):
+        import time
+
+        _ensure_qapp()
+        emitted = []
+        listener = lambda text="", **kw: emitted.append(text)
+        bus.on(EVENT_SKILL_RESULT, listener)
+        try:
+            sm = StateMachine(PetState.IDLE)
+            beh = BehaviorManager(sm, idle_to_sleep_seconds=1, auto_wander=False, state_change_bubble=False)
+            beh._last_active_ts = time.monotonic() - 5.0
+            beh._on_check()
+            self.assertEqual(sm.state, PetState.SLEEPY)
+            self.assertEqual(emitted, [])
+
+            beh.state_change_bubble = True
+            sm.force_to(PetState.IDLE)
+            beh._last_active_ts = time.monotonic() - 5.0
+            beh._on_check()
+            self.assertEqual(sm.state, PetState.SLEEPY)
+            self.assertEqual(len(emitted), 1)
+        finally:
+            bus.off(EVENT_SKILL_RESULT, listener)
 
 
 if __name__ == "__main__":

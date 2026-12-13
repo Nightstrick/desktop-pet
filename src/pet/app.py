@@ -1,5 +1,6 @@
 """DesktopPet 主程序装配器 —— 串联 24 动作状态机、自主生活、10 类通用技能、AI 大脑、热键、气泡与设置中心。"""
 import random
+import time
 from PySide6.QtCore import QTimer
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication
@@ -110,9 +111,16 @@ class PetApp:
             ambient_level=str(self.config.get("ambient_level", "medium")),
             lock_position=bool(self.config.get("lock_position", False)),
             context_sensing=bool(self.config.get("context_sensing", True)),
+            state_change_bubble=bool(self.config.get("state_change_bubble", True)),
             window=self.window,
             parent=self.window,
         )
+
+        # 6.5 待办提醒巡检定时器（15 秒精度）
+        self._last_todo_periodic_ts = time.monotonic()
+        self._note_reminder_timer = QTimer(self.window)
+        self._note_reminder_timer.setInterval(15000)
+        self._note_reminder_timer.timeout.connect(self._check_note_reminders)
 
         # 7. 右下角系统托盘
         self.tray = Tray(
@@ -181,6 +189,7 @@ class PetApp:
         """设置保存后的全量热重载（零重启生效）。"""
         self._apply_visual_settings(dict(self.config.data))
         self.behavior.apply_config(self.config)
+        self._last_todo_periodic_ts = time.monotonic()
         self.llm = create_llm(self.config)
         self.llm_online = self._probe_llm_online()
         self.agent.apply_config(self.llm, self.config)
@@ -293,13 +302,13 @@ class PetApp:
         meta = STATE_META.get(st, {})
         if meta.get("loop") and st not in (PetState.IDLE, PetState.SLEEP):
             self._emotion_reset_timer.start(int(meta.get("duration_ms") or 12000))
-        if st != PetState.IDLE:
+        if st != PetState.IDLE and bool(self.config.get("state_change_bubble", True)):
             self.show_bubble(f"正在表演：{meta.get('label', st.value)}", ms=2200)
 
     def _on_clicked(self, **kw):
         self._emotion_reset_timer.stop()
         st, line = self.behavior.handle_poke()
-        if line:
+        if line and bool(self.config.get("state_change_bubble", True)):
             self.show_bubble(line, ms=2600)
         if STATE_META.get(st, {}).get("loop") and st != PetState.IDLE:
             self._emotion_reset_timer.start(C.HAPPY_DURATION_MS)
@@ -542,6 +551,29 @@ class PetApp:
         dlg.raise_()
         dlg.activateWindow()
 
+    def _check_note_reminders(self):
+        """检查到点的单条待办提醒，以及可选的未完成待办定时汇总提醒。"""
+        due_items = self.notes_service.pop_due_reminders()
+        if due_items:
+            lines = [f"⏰ 待办提醒：{it['content']}" for it in due_items]
+            msg = "\n".join(lines)
+            self._trigger_emotion("excited")
+            self.show_bubble(msg, ms=9500)
+            self.tray.notify("真白 · 待办提醒", "；".join(it["content"] for it in due_items))
+
+        mins = int(self.config.get("todo_remind_minutes", 0) or 0)
+        if mins > 0:
+            now = time.monotonic()
+            if (now - self._last_todo_periodic_ts) >= mins * 60:
+                self._last_todo_periodic_ts = now
+                desc = bool(self.config.get("notes_sort_desc", True))
+                pending = self.notes_service.list_notes(include_done=False, descending=desc)
+                if pending:
+                    summary = f"📌 你还有 {len(pending)} 条未完成待办，最近一条：{pending[0]['content']}"
+                    self._trigger_emotion("curious")
+                    self.show_bubble(summary, ms=7500)
+                    self.tray.notify("真白 · 待办汇总", summary)
+
     # ---------- 生命周期 ----------
     def start(self):
         self.window.show()
@@ -549,6 +581,7 @@ class PetApp:
         self.window.activateWindow()
         self.tray.show()
         self.behavior.start()
+        self._note_reminder_timer.start()
         self.assets.preload_background()
         if bool(self.config.get("startup_greeting", True)):
             pet_name = str(self.config.get("pet_name", "真白") or "真白")
@@ -562,6 +595,8 @@ class PetApp:
         log.info("退出")
         self._save_position()
         self.behavior.stop()
+        if self._note_reminder_timer.isActive():
+            self._note_reminder_timer.stop()
         self.hotkey_service.unregister()
         self.assets.shutdown()
         if self._worker is not None and self._worker.isRunning():
