@@ -1,0 +1,1386 @@
+"""极简高效偏好设置中心（Linear + macOS Sequoia + Raycast 风格）：极速缩略图、线性图标、分段控件与内嵌分组列表。"""
+import copy
+import os
+from pathlib import Path
+import sys
+from typing import Callable, Optional
+
+from PySide6.QtCore import Qt, QThread, QTimer, Signal
+from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPalette
+from PySide6.QtWidgets import (
+    QComboBox,
+    QDialog,
+    QFileDialog,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QPushButton,
+    QScrollArea,
+    QSlider,
+    QStackedWidget,
+    QTextEdit,
+    QVBoxLayout,
+    QWidget,
+)
+
+from pet.agent.agent import PERSONA_PRESETS
+from pet.agent.llm import API_PRESETS, OllamaLLM, OpenAICompatibleLLM
+from pet.core.event_bus import bus, EVENT_CONFIG_CHANGED, EVENT_PLAY_ANIMATION
+from pet.core.logging import log_swallowed
+from pet.core.state_machine import PetState, STATE_META
+from pet.paths import CONFIG
+from pet.skills.base import REGISTRY
+from pet.ui.icons import make_icon
+from pet.ui.theme import (
+    InsetGroup,
+    SegmentedControl,
+    THEMES,
+    ToggleSwitch,
+    build_dialog_qss,
+    get_theme,
+)
+
+
+def _is_windows_autostart_enabled() -> bool:
+    if sys.platform != "win32":
+        return False
+    try:
+        import winreg
+
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\Run",
+            0,
+            winreg.KEY_READ,
+        ) as key:
+            for val_name in ("DesktopPetMashiro", "DesktopPetShirone"):
+                try:
+                    winreg.QueryValueEx(key, val_name)
+                    return True
+                except FileNotFoundError:
+                    continue
+            return False
+    except OSError:
+        return False
+
+
+def _set_windows_autostart(enabled: bool) -> bool:
+    if sys.platform != "win32":
+        return False
+    try:
+        import winreg
+
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\Run",
+            0,
+            winreg.KEY_SET_VALUE,
+        ) as key:
+            if enabled:
+                if getattr(sys, "frozen", False):
+                    cmd = f'"{sys.executable}"'
+                else:
+                    pyw = Path(sys.executable).with_name("pythonw.exe")
+                    exe = str(pyw) if pyw.exists() else sys.executable
+                    cmd = f'"{exe}" -m pet'
+                winreg.SetValueEx(key, "DesktopPetMashiro", 0, winreg.REG_SZ, cmd)
+            else:
+                for val_name in ("DesktopPetMashiro", "DesktopPetShirone"):
+                    try:
+                        winreg.DeleteValue(key, val_name)
+                    except FileNotFoundError:
+                        pass
+        return True
+    except Exception as exc:
+        log_swallowed("settings.autostart", exc)
+        return False
+
+
+def _sync_win_titlebar_theme(hwnd: int, is_dark: bool):
+    """在 Windows 11 上同步系统标题栏亮/暗色，避免浅色面板配黑标题栏或系统深色串色。"""
+    if sys.platform != "win32" or not hwnd:
+        return
+    try:
+        import ctypes
+
+        val = ctypes.c_int(1 if is_dark else 0)
+        # 20 = DWMWA_USE_IMMERSIVE_DARK_MODE (Win11 / Win10 20H1+)
+        ctypes.windll.dwmapi.DwmSetWindowAttribute(
+            ctypes.c_void_p(int(hwnd)), 20, ctypes.byref(val), ctypes.sizeof(val)
+        )
+    except Exception:
+        pass
+
+
+class _ProbeWorker(QThread):
+    done = Signal(bool, str, list)
+
+    def __init__(self, provider: str, host_or_url: str, api_key: str, model: str, parent=None):
+        super().__init__(parent)
+        self.provider = provider
+        self.host_or_url = host_or_url
+        self.api_key = api_key
+        self.model = model
+
+    def run(self):
+        try:
+            if self.provider == "ollama":
+                client = OllamaLLM(model=self.model or "qwen2.5:3b", host=self.host_or_url or "http://127.0.0.1:11434")
+                ok, msg, models = client.test_connection()
+                self.done.emit(ok, msg, models)
+            elif self.provider == "api":
+                client = OpenAICompatibleLLM(
+                    base_url=self.host_or_url,
+                    api_key=self.api_key,
+                    model=self.model,
+                )
+                ok, msg, models = client.test_connection()
+                self.done.emit(ok, msg, models)
+            else:
+                self.done.emit(True, "当前选择了纯离线关键词兜底模式，无需联网。", [])
+        except Exception as exc:
+            self.done.emit(False, f"连接测试失败：{exc}", [])
+
+
+class _SwatchBadge(QWidget):
+    """极简双色小色块（底色圆 + 强调色小点），用于主题卡片视觉预览。"""
+
+    def __init__(self, bg_hex: str, accent_hex: str, border_hex: str, parent=None):
+        super().__init__(parent)
+        self.setFixedSize(28, 28)
+        self._bg = QColor(bg_hex)
+        self._accent = QColor(accent_hex)
+        self._border = QColor(border_hex)
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setPen(self._border)
+        p.setBrush(self._bg)
+        p.drawEllipse(2, 2, 24, 24)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(self._accent)
+        p.drawEllipse(14, 14, 10, 10)
+
+
+class _ActionCard(QFrame):
+    """动作剧场极简立绘卡片：零 Emoji，右上角细小循环标记，点亮选中边框。"""
+
+    clicked = Signal(str)
+
+    def __init__(self, state_val: str, label: str, category: str, loop: bool, preview_pm=None, theme=None, parent=None):
+        super().__init__(parent)
+        self.state_val = state_val
+        self.category = category
+        self._selected = False
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFixedHeight(122)
+        self.setObjectName("ActionCard")
+        t = theme or get_theme("snow_blue")
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(8, 6, 8, 8)
+        lay.setSpacing(4)
+
+        top_meta = QHBoxLayout()
+        top_meta.setContentsMargins(0, 0, 0, 0)
+        top_meta.addStretch(1)
+        self._badge = QLabel("循环" if loop else "单次", self)
+        self._badge.setFont(QFont("Microsoft YaHei", 8))
+        top_meta.addWidget(self._badge)
+        lay.addLayout(top_meta)
+
+        thumb = QLabel(self)
+        thumb.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        thumb.setFixedSize(68, 68)
+        if preview_pm is not None and not preview_pm.isNull():
+            thumb.setPixmap(preview_pm)
+        else:
+            thumb.setText(state_val[:4])
+        lay.addWidget(thumb, 0, Qt.AlignmentFlag.AlignCenter)
+
+        self._title = QLabel(label, self)
+        self._title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._title.setFont(QFont("Microsoft YaHei", 9.5, QFont.Weight.Bold))
+        lay.addWidget(self._title)
+
+        self.apply_theme(t)
+
+    def set_selected(self, selected: bool, theme: dict):
+        self._selected = bool(selected)
+        self.apply_theme(theme)
+
+    def apply_theme(self, t: dict):
+        self._badge.setStyleSheet(f"color: {t['text_muted']}; background: transparent;")
+        self._title.setStyleSheet(f"color: {t['accent'] if self._selected else t['text']}; background: transparent;")
+        if self._selected:
+            self.setStyleSheet(
+                f"QFrame#ActionCard {{ background-color: {t['accent_soft']}; border: 1.5px solid {t['accent']}; border-radius: 9px; }}"
+            )
+        else:
+            self.setStyleSheet(
+                f"QFrame#ActionCard {{ background-color: {t['card']}; border: 1px solid {t['border']}; border-radius: 9px; }}"
+                f"QFrame#ActionCard:hover {{ border: 1.2px solid {t['accent']}; background-color: {t['card_alt']}; }}"
+            )
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton and self.rect().contains(event.position().toPoint()):
+            self.clicked.emit(self.state_val)
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+
+class SettingsDialog(QDialog):
+    """线性精致 5 标签设置中心：外观、动作剧场、AI 模型、技能与快捷、便签与计时。"""
+
+    def __init__(
+        self,
+        config,
+        asset_manager=None,
+        notes_service=None,
+        timer_service=None,
+        agent=None,
+        on_live_preview: Optional[Callable[[dict], None]] = None,
+        on_applied: Optional[Callable[[], None]] = None,
+        parent=None,
+    ):
+        super().__init__(parent)
+        self.config = config
+        self.assets = asset_manager
+        self.notes = notes_service
+        self.timers = timer_service
+        self.agent = agent
+        self._on_live_preview = on_live_preview
+        self._on_applied = on_applied
+
+        self._initial_snapshot = copy.deepcopy(getattr(config, "data", {}))
+        self._theme_name = str(config.get("theme", "snow_blue") or "snow_blue")
+        self._provider = str(config.get("llm_provider", "ollama") or "ollama").lower()
+        self._saved_committed = False
+        self._probe_worker: Optional[_ProbeWorker] = None
+
+        self._switches: list[ToggleSwitch] = []
+        self._inset_groups: list[InsetGroup] = []
+        self._segments: list[SegmentedControl] = []
+        self._scroll_areas: list[QScrollArea] = []
+        self._action_cards: list[_ActionCard] = []
+        self._skill_switches: dict[str, ToggleSwitch] = {}
+        self._selected_action: str = ""
+        self._active_category: str = "全部"
+
+        self.setWindowTitle("真白 · 偏好设置")
+        self.resize(940, 680)
+        self.setMinimumSize(860, 600)
+        if self.assets is not None:
+            ic = self.assets.get_icon_pixmap()
+            if ic is not None:
+                self.setWindowIcon(QIcon(ic))
+
+        self._build_ui()
+        self._load_values()
+        self._apply_theme(self._theme_name)
+
+        self._timer_refresh = QTimer(self)
+        self._timer_refresh.setInterval(1000)
+        self._timer_refresh.timeout.connect(self._refresh_timers_ui)
+        self._timer_refresh.start()
+
+    # ---------------- 排版构造小助手 ----------------
+    def _wrap_scroll(self, inner: QWidget) -> QScrollArea:
+        inner.setObjectName("ScrollPage")
+        inner.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        sa = QScrollArea(self)
+        sa.setWidgetResizable(True)
+        sa.setFrameShape(QFrame.Shape.NoFrame)
+        sa.viewport().setObjectName("ScrollViewport")
+        sa.viewport().setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        sa.setWidget(inner)
+        self._scroll_areas.append(sa)
+        return sa
+
+    def _add_page_header(self, lay: QVBoxLayout, title: str, subtitle: str):
+        hdr = QVBoxLayout()
+        hdr.setSpacing(2)
+        t_lbl = QLabel(title, self)
+        t_lbl.setProperty("class", "PageTitle")
+        s_lbl = QLabel(subtitle, self)
+        s_lbl.setProperty("class", "Muted")
+        hdr.addWidget(t_lbl)
+        hdr.addWidget(s_lbl)
+        lay.addLayout(hdr)
+
+    def _add_group_title(self, lay: QVBoxLayout, title: str):
+        lbl = QLabel(title, self)
+        lbl.setProperty("class", "GroupTitle")
+        lay.addWidget(lbl)
+
+    def _make_inset_group(self) -> InsetGroup:
+        grp = InsetGroup(get_theme(self._theme_name), self)
+        self._inset_groups.append(grp)
+        return grp
+
+    def _make_row_widget(self) -> tuple[QWidget, QHBoxLayout]:
+        w = QWidget(self)
+        rl = QHBoxLayout(w)
+        rl.setContentsMargins(14, 10, 14, 10)
+        rl.setSpacing(12)
+        return w, rl
+
+    def _add_toggle_row(self, grp: InsetGroup, title: str, desc: str = "", badge: str = "") -> ToggleSwitch:
+        w, rl = self._make_row_widget()
+        col = QVBoxLayout()
+        col.setSpacing(2)
+
+        top_r = QHBoxLayout()
+        top_r.setSpacing(6)
+        lbl = QLabel(title, w)
+        lbl.setFont(QFont("Microsoft YaHei", 10, QFont.Weight.Bold))
+        top_r.addWidget(lbl)
+        if badge:
+            bd = QLabel(badge, w)
+            bd.setProperty("class", "DangerTag")
+            bd.setStyleSheet("background: #FEF3C7; color: #92400E; border-radius: 4px; padding: 1px 6px; font-size: 8.5pt;")
+            top_r.addWidget(bd)
+        top_r.addStretch(1)
+        col.addLayout(top_r)
+
+        if desc:
+            sub = QLabel(desc, w)
+            sub.setProperty("class", "Muted")
+            sub.setWordWrap(True)
+            col.addWidget(sub)
+
+        t = get_theme(self._theme_name)
+        sw = ToggleSwitch(False, accent_color=t["accent"], off_color=t["switch_off"], parent=w)
+        self._switches.append(sw)
+        rl.addLayout(col, 1)
+        rl.addWidget(sw, 0, Qt.AlignmentFlag.AlignVCenter)
+        grp.add_row(w)
+        return sw
+
+    def _add_slider_row(self, grp: InsetGroup, title: str, lo: int, hi: int, fmt_fn: Callable[[int], str]) -> tuple[QSlider, QLabel]:
+        w, rl = self._make_row_widget()
+        lbl = QLabel(title, w)
+        lbl.setFixedWidth(156)
+        sld = QSlider(Qt.Orientation.Horizontal, w)
+        sld.setRange(lo, hi)
+        val_lbl = QLabel(fmt_fn(lo), w)
+        val_lbl.setProperty("class", "ValBadge")
+        val_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        val_lbl.setFixedWidth(72)
+        sld.valueChanged.connect(lambda v: val_lbl.setText(fmt_fn(v)))
+        rl.addWidget(lbl)
+        rl.addWidget(sld, 1)
+        rl.addWidget(val_lbl)
+        grp.add_row(w)
+        return sld, val_lbl
+
+    def _add_control_row(self, grp: InsetGroup, title: str, control: QWidget):
+        w, rl = self._make_row_widget()
+        lbl = QLabel(title, w)
+        lbl.setFixedWidth(156)
+        rl.addWidget(lbl)
+        rl.addWidget(control, 1)
+        grp.add_row(w)
+
+    # ---------------- 主框架构建 ----------------
+    def _build_ui(self):
+        root = QHBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+
+        # -------- 左侧极简导航栏 --------
+        sidebar = QWidget(self)
+        sidebar.setObjectName("Sidebar")
+        sidebar.setFixedWidth(226)
+        sb_lay = QVBoxLayout(sidebar)
+        sb_lay.setContentsMargins(14, 18, 14, 14)
+        sb_lay.setSpacing(4)
+
+        avatar_frame = QFrame(sidebar)
+        avatar_frame.setObjectName("AvatarRing")
+        avatar_frame.setFixedSize(84, 84)
+        avatar_frame.setCursor(Qt.CursorShape.PointingHandCursor)
+        avatar_frame.setToolTip("点击让真白打个招呼")
+        av_lay = QVBoxLayout(avatar_frame)
+        av_lay.setContentsMargins(4, 4, 4, 4)
+        av_lbl = QLabel(avatar_frame)
+        av_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        if self.assets is not None:
+            pm = self.assets.get_preview_pixmap("idle", size=68, dpr=2.0)
+            if pm is not None:
+                av_lbl.setPixmap(pm)
+        av_lay.addWidget(av_lbl)
+        avatar_frame.mouseReleaseEvent = lambda _ev: bus.emit(EVENT_PLAY_ANIMATION, state="wave")
+        self._avatar_frame = avatar_frame
+
+        self.lbl_sidebar_name = QLabel("真白", sidebar)
+        self.lbl_sidebar_name.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_sidebar_name.setFont(QFont("Microsoft YaHei", 13, QFont.Weight.Bold))
+
+        self.lbl_sidebar_status = QLabel("桌面智能助手", sidebar)
+        self.lbl_sidebar_status.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_sidebar_status.setProperty("class", "Muted")
+
+        sb_lay.addWidget(avatar_frame, 0, Qt.AlignmentFlag.AlignCenter)
+        sb_lay.addSpacing(4)
+        sb_lay.addWidget(self.lbl_sidebar_name)
+        sb_lay.addWidget(self.lbl_sidebar_status)
+        sb_lay.addSpacing(14)
+
+        self._nav_defs = [
+            ("sliders", "外观与窗口", 0),
+            ("sparkles", "动作剧场", 1),
+            ("cpu", "AI 模型与人设", 2),
+            ("grid", "技能与快捷", 3),
+            ("bookmark", "便签与计时", 4),
+        ]
+        self._nav_buttons: list[tuple[str, QPushButton]] = []
+        for icon_name, text, idx in self._nav_defs:
+            btn = QPushButton(f"  {text}", sidebar)
+            btn.setProperty("class", "NavBtn")
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.clicked.connect(lambda _=False, i=idx: self.switch_tab(i))
+            sb_lay.addWidget(btn)
+            self._nav_buttons.append((icon_name, btn))
+
+        sb_lay.addStretch(1)
+        ver_lbl = QLabel("Mashiro · v2.0", sidebar)
+        ver_lbl.setProperty("class", "Muted")
+        ver_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        sb_lay.addWidget(ver_lbl)
+        root.addWidget(sidebar)
+
+        # -------- 右侧内容 + 底栏 --------
+        right_col = QVBoxLayout()
+        right_col.setContentsMargins(0, 0, 0, 0)
+        right_col.setSpacing(0)
+
+        self.stack = QStackedWidget(self)
+        self.stack.addWidget(self._build_appearance_tab())
+        self.stack.addWidget(self._build_theater_tab())
+        self.stack.addWidget(self._build_ai_tab())
+        self.stack.addWidget(self._build_skills_tab())
+        self.stack.addWidget(self._build_notes_tab())
+        right_col.addWidget(self.stack, 1)
+
+        footer = QFrame(self)
+        footer.setObjectName("FooterBar")
+        ft_lay = QHBoxLayout(footer)
+        ft_lay.setContentsMargins(20, 10, 20, 12)
+        ft_lay.setSpacing(10)
+        self.lbl_footer_status = QLabel("滑块改动即时预览，点「保存并应用」写入配置。", footer)
+        self.lbl_footer_status.setProperty("class", "Muted")
+
+        self.btn_cancel = QPushButton("关闭", footer)
+        self.btn_cancel.setProperty("class", "SoftBtn")
+        self.btn_cancel.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_cancel.clicked.connect(self.reject)
+
+        self.btn_save = QPushButton("保存并应用", footer)
+        self.btn_save.setProperty("class", "PrimaryBtn")
+        self.btn_save.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_save.clicked.connect(self._on_save_clicked)
+
+        ft_lay.addWidget(self.lbl_footer_status, 1)
+        ft_lay.addWidget(self.btn_cancel)
+        ft_lay.addWidget(self.btn_save)
+        right_col.addWidget(footer)
+
+        root.addLayout(right_col, 1)
+        self.switch_tab(0)
+
+    def switch_tab(self, index: int):
+        self.stack.setCurrentIndex(index)
+        t = get_theme(self._theme_name)
+        for i, (icon_name, btn) in enumerate(self._nav_buttons):
+            active = i == index
+            btn.setProperty("active", "true" if active else "false")
+            btn.setIcon(make_icon(icon_name, t["accent"] if active else t["text_muted"], 15))
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
+        if index == 4:
+            self._refresh_notes_ui()
+            self._refresh_timers_ui()
+
+    # ================================================================
+    # Tab 1: 外观与窗口
+    # ================================================================
+    def _build_appearance_tab(self) -> QScrollArea:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(24, 20, 24, 20)
+        lay.setSpacing(12)
+
+        self._add_page_header(lay, "外观与窗口", "统一设定界面配色、真白桌面大小、透明度以及窗口行为。")
+
+        self._add_group_title(lay, "主题配色")
+        theme_row = QHBoxLayout()
+        theme_row.setSpacing(10)
+        self._theme_cards: dict[str, QFrame] = {}
+        for key, tinfo in THEMES.items():
+            card = QFrame(page)
+            card.setObjectName("ThemeCard")
+            card.setCursor(Qt.CursorShape.PointingHandCursor)
+            card.setFixedHeight(74)
+            cl = QHBoxLayout(card)
+            cl.setContentsMargins(14, 10, 14, 10)
+            cl.setSpacing(10)
+            swatch = _SwatchBadge(tinfo["bg"], tinfo["accent"], tinfo["border"], card)
+            tcol = QVBoxLayout()
+            tcol.setSpacing(2)
+            tname = QLabel(tinfo["name"], card)
+            tname.setFont(QFont("Microsoft YaHei", 10.5, QFont.Weight.Bold))
+            tdesc = QLabel(tinfo["desc"], card)
+            tdesc.setProperty("class", "Muted")
+            tcol.addWidget(tname)
+            tcol.addWidget(tdesc)
+            cl.addWidget(swatch)
+            cl.addLayout(tcol, 1)
+            card.mouseReleaseEvent = lambda ev, k=key: self._select_theme(k) if ev.button() == Qt.MouseButton.LeftButton else None
+            theme_row.addWidget(card, 1)
+            self._theme_cards[key] = card
+        lay.addLayout(theme_row)
+
+        self._add_group_title(lay, "显示与帧率")
+        grp_disp = self._make_inset_group()
+        self.sld_scale, _ = self._add_slider_row(grp_disp, "角色缩放比例", 50, 150, lambda v: f"{v}%")
+        self.sld_scale.valueChanged.connect(self._on_scale_changed)
+        self.sld_opacity, _ = self._add_slider_row(grp_disp, "窗口不透明度", 35, 100, lambda v: f"{v}%")
+        self.sld_opacity.valueChanged.connect(self._on_opacity_changed)
+        self.seg_fps = SegmentedControl([("24 FPS 原画", 24), ("16 FPS 均衡", 16), ("12 FPS 省电", 12)], 24, parent=self)
+        self._segments.append(self.seg_fps)
+        self._add_control_row(grp_disp, "刷新帧率上限", self.seg_fps)
+        lay.addWidget(grp_disp)
+
+        self._add_group_title(lay, "窗口与启动")
+        grp_win = self._make_inset_group()
+        self.sw_top = self._add_toggle_row(grp_win, "始终置于窗口最前", "关闭后普通应用窗口可覆盖桌宠")
+        self.sw_lock = self._add_toggle_row(grp_win, "锁定桌面位置", "开启后不可拖动也不主动走动，仍可点击与对话")
+        self.sw_greeting = self._add_toggle_row(grp_win, "启动时挥手问候", "打开时播放招手动画并显示一句欢迎语")
+        self.sw_autostart = self._add_toggle_row(grp_win, "开机自动启动", "写入当前用户的 Windows 启动项")
+        lay.addWidget(grp_win)
+        lay.addStretch(1)
+        return self._wrap_scroll(page)
+
+    # ================================================================
+    # Tab 2: 动作剧场
+    # ================================================================
+    def _build_theater_tab(self) -> QScrollArea:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(24, 20, 24, 20)
+        lay.setSpacing(12)
+
+        self._add_page_header(lay, "动作剧场与行为", "全部 24 套透明动画，点击卡片立即让真白在桌面上演出。")
+
+        # 筛选胶囊 + 快捷控制
+        toolbar = QHBoxLayout()
+        toolbar.setSpacing(8)
+        self.seg_cat = SegmentedControl(
+            [
+                ("全部", "全部"),
+                ("待机", "待机与休息"),
+                ("情绪", "情绪反应"),
+                ("移动", "对话与移动"),
+                ("日常", "日常陪伴"),
+            ],
+            "全部",
+            parent=self,
+        )
+        self.seg_cat.changed.connect(self._filter_theater_cards)
+        self._segments.append(self.seg_cat)
+
+        self.btn_rand_anim = QPushButton(" 随机", page)
+        self.btn_rand_anim.setProperty("class", "SoftBtn")
+        self.btn_rand_anim.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_rand_anim.clicked.connect(self._play_random_theater)
+
+        self.btn_idle_anim = QPushButton(" 待机", page)
+        self.btn_idle_anim.setProperty("class", "SoftBtn")
+        self.btn_idle_anim.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_idle_anim.clicked.connect(lambda: self._play_theater_card("idle"))
+
+        toolbar.addWidget(self.seg_cat)
+        toolbar.addStretch(1)
+        toolbar.addWidget(self.btn_rand_anim)
+        toolbar.addWidget(self.btn_idle_anim)
+        lay.addLayout(toolbar)
+
+        self._theater_grid_host = QWidget(page)
+        self._theater_grid = QGridLayout(self._theater_grid_host)
+        self._theater_grid.setContentsMargins(0, 0, 0, 0)
+        self._theater_grid.setSpacing(8)
+
+        for st in PetState:
+            meta = STATE_META[st]
+            pm = self.assets.get_preview_pixmap(st.value, size=68, dpr=2.0) if self.assets else None
+            card = _ActionCard(
+                st.value,
+                meta["label"],
+                meta["category"],
+                bool(meta["loop"]),
+                preview_pm=pm,
+                theme=get_theme(self._theme_name),
+                parent=self._theater_grid_host,
+            )
+            card.clicked.connect(self._play_theater_card)
+            self._action_cards.append(card)
+        self._reflow_theater_grid()
+        lay.addWidget(self._theater_grid_host)
+
+        self._add_group_title(lay, "自主生活节律")
+        grp_beh = self._make_inset_group()
+        self.sw_wander = self._add_toggle_row(grp_beh, "桌面自主散步巡逻", "空闲时沿桌面水平走动或小跑，朝右自动镜像")
+        self.sw_context_sensing = self._add_toggle_row(
+            grp_beh,
+            "场景与打字感知联动",
+            "敲键盘时陪你写代码，听歌或看文档时自动切换对应陪伴动作（绝不记录按键内容）",
+        )
+        self.seg_ambient = SegmentedControl(
+            [("关闭", "off"), ("低频", "low"), ("适中", "medium"), ("活泼", "high")],
+            "medium",
+            parent=self,
+        )
+        self._segments.append(self.seg_ambient)
+        self._add_control_row(grp_beh, "自主小动作频率", self.seg_ambient)
+        self.sld_sleep, _ = self._add_slider_row(
+            grp_beh, "无操作入睡时间", 0, 30, lambda v: "不自动" if v == 0 else f"{v} 分钟"
+        )
+        self.sld_break, _ = self._add_slider_row(
+            grp_beh, "久坐休息提醒", 0, 120, lambda v: "关闭" if v == 0 else f"{v} 分钟"
+        )
+        lay.addWidget(grp_beh)
+        lay.addStretch(1)
+        return self._wrap_scroll(page)
+
+    def _filter_theater_cards(self, category: str):
+        self._active_category = str(category or "全部")
+        self._reflow_theater_grid()
+
+    def _reflow_theater_grid(self):
+        while self._theater_grid.count():
+            self._theater_grid.takeAt(0)
+        visible_cards = []
+        for card in self._action_cards:
+            show = self._active_category == "全部" or card.category == self._active_category
+            card.setVisible(show)
+            if show:
+                visible_cards.append(card)
+        for idx, card in enumerate(visible_cards):
+            self._theater_grid.addWidget(card, idx // 4, idx % 4)
+
+    def _play_theater_card(self, state_val: str):
+        self._selected_action = state_val
+        t = get_theme(self._theme_name)
+        for card in self._action_cards:
+            card.set_selected(card.state_val == state_val, t)
+        bus.emit(EVENT_PLAY_ANIMATION, state=state_val)
+
+    def _play_random_theater(self):
+        bus.emit(EVENT_PLAY_ANIMATION, state="random")
+
+    # ================================================================
+    # Tab 3: AI 模型与人设
+    # ================================================================
+    def _build_ai_tab(self) -> QScrollArea:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(24, 20, 24, 20)
+        lay.setSpacing(12)
+
+        self._add_page_header(lay, "AI 模型与人设", "自由切换本地 Ollama、云端兼容 API 或零延迟纯离线规则模式。")
+
+        self.seg_provider = SegmentedControl(
+            [("本地 Ollama", "ollama"), ("外接 API", "api"), ("纯离线规则", "offline")],
+            "ollama",
+            parent=self,
+        )
+        self.seg_provider.changed.connect(self._select_provider)
+        self._segments.append(self.seg_provider)
+        lay.addWidget(self.seg_provider)
+
+        self._add_group_title(lay, "连接与参数")
+        grp_conn = self._make_inset_group()
+
+        # 平台快捷预设行
+        preset_w, preset_rl = self._make_row_widget()
+        preset_rl.setSpacing(6)
+        preset_lbl = QLabel("常用平台预设", preset_w)
+        preset_lbl.setFixedWidth(104)
+        preset_rl.addWidget(preset_lbl)
+        for _, pdata in API_PRESETS.items():
+            chip = QPushButton(pdata["label"].split(" ")[0], preset_w)
+            chip.setProperty("class", "ChipBtn")
+            chip.setCursor(Qt.CursorShape.PointingHandCursor)
+            chip.clicked.connect(lambda _=False, d=pdata: self._apply_api_preset(d))
+            preset_rl.addWidget(chip)
+        preset_rl.addStretch(1)
+        grp_conn.add_row(preset_w)
+
+        self.ed_ollama_host = QLineEdit(page)
+        self.ed_ollama_host.setPlaceholderText("http://127.0.0.1:11434")
+        self._add_control_row(grp_conn, "Ollama 服务地址", self.ed_ollama_host)
+
+        self.ed_api_url = QLineEdit(page)
+        self.ed_api_url.setPlaceholderText("https://api.deepseek.com/v1")
+        self._add_control_row(grp_conn, "API Base URL", self.ed_api_url)
+
+        key_w = QWidget(page)
+        key_rl = QHBoxLayout(key_w)
+        key_rl.setContentsMargins(0, 0, 0, 0)
+        key_rl.setSpacing(6)
+        self.ed_api_key = QLineEdit(key_w)
+        self.ed_api_key.setEchoMode(QLineEdit.EchoMode.Password)
+        self.ed_api_key.setPlaceholderText("sk-...")
+        self.btn_toggle_key = QPushButton("", key_w)
+        self.btn_toggle_key.setProperty("class", "SoftBtn")
+        self.btn_toggle_key.setFixedSize(34, 30)
+        self.btn_toggle_key.clicked.connect(self._toggle_api_key_visibility)
+        key_rl.addWidget(self.ed_api_key, 1)
+        key_rl.addWidget(self.btn_toggle_key)
+        self._add_control_row(grp_conn, "API Key", key_w)
+
+        mod_w = QWidget(page)
+        mod_rl = QHBoxLayout(mod_w)
+        mod_rl.setContentsMargins(0, 0, 0, 0)
+        mod_rl.setSpacing(6)
+        self.cmb_model = QComboBox(mod_w)
+        self.cmb_model.setEditable(True)
+        self.btn_probe = QPushButton(" 测试并拉取", mod_w)
+        self.btn_probe.setProperty("class", "SoftBtn")
+        self.btn_probe.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_probe.clicked.connect(self._probe_llm)
+        mod_rl.addWidget(self.cmb_model, 1)
+        mod_rl.addWidget(self.btn_probe)
+        self._add_control_row(grp_conn, "模型名称", mod_w)
+
+        st_w, st_rl = self._make_row_widget()
+        self.lbl_probe_result = QLabel("点击「测试并拉取」可检测接口延迟并自动读取可用模型列表。", st_w)
+        self.lbl_probe_result.setProperty("class", "Muted")
+        self.lbl_probe_result.setWordWrap(True)
+        st_rl.addWidget(self.lbl_probe_result)
+        grp_conn.add_row(st_w)
+
+        self.sw_think = self._add_toggle_row(
+            grp_conn,
+            "开启推理思考模式 (think)",
+            "Qwen3.5 / Qwen4 支持，开启后会多花数秒思考；日常助手建议保持关闭",
+        )
+        self.sld_temp, _ = self._add_slider_row(grp_conn, "回复随机度", 0, 10, lambda v: f"{v / 10:.1f}")
+        self.sld_mem, _ = self._add_slider_row(grp_conn, "上下文记忆轮数", 4, 30, lambda v: f"{v} 轮")
+        lay.addWidget(grp_conn)
+
+        self._add_group_title(lay, "角色与性格")
+        grp_p = self._make_inset_group()
+        self.ed_pet_name = QLineEdit(page)
+        self._add_control_row(grp_p, "桌宠称呼", self.ed_pet_name)
+
+        self.seg_persona = SegmentedControl(
+            [("可爱", "cute"), ("极客", "geek"), ("傲娇", "tsundere"), ("学习", "study"), ("自定义", "custom")],
+            "cute",
+            parent=self,
+        )
+        self.seg_persona.changed.connect(lambda _v: self._on_persona_changed())
+        self._segments.append(self.seg_persona)
+        self._add_control_row(grp_p, "性格风格", self.seg_persona)
+
+        cust_w, cust_rl = self._make_row_widget()
+        self.ed_custom_persona = QTextEdit(cust_w)
+        self.ed_custom_persona.setFixedHeight(70)
+        self.ed_custom_persona.setPlaceholderText("选择「自定义」时生效，可用 {name} 代表桌宠昵称…")
+        cust_rl.addWidget(self.ed_custom_persona)
+        grp_p.add_row(cust_w)
+
+        clr_w, clr_rl = self._make_row_widget()
+        self.btn_clear_mem = QPushButton(" 清空当前对话记忆", clr_w)
+        self.btn_clear_mem.setProperty("class", "SoftBtn")
+        self.btn_clear_mem.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_clear_mem.clicked.connect(self._clear_agent_memory)
+        clr_rl.addWidget(self.btn_clear_mem)
+        clr_rl.addStretch(1)
+        grp_p.add_row(clr_w)
+        lay.addWidget(grp_p)
+
+        lay.addStretch(1)
+        return self._wrap_scroll(page)
+
+    # ================================================================
+    # Tab 4: 技能与快捷
+    # ================================================================
+    def _build_skills_tab(self) -> QScrollArea:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(24, 20, 24, 20)
+        lay.setSpacing(12)
+
+        self._add_page_header(lay, "技能与快捷", "管理全局唤起热键、高危权限以及内置 24 项电脑技能。")
+
+        self._add_group_title(lay, "热键与权限")
+        grp_hk = self._make_inset_group()
+        self.cmb_hotkey = QComboBox(page)
+        for hk in ("Alt+Space", "Ctrl+Alt+P", "Ctrl+Alt+S", "Ctrl+Shift+Space", "关闭"):
+            self.cmb_hotkey.addItem(hk, hk)
+        self._add_control_row(grp_hk, "全局唤起热键", self.cmb_hotkey)
+        self.sw_shell = self._add_toggle_row(
+            grp_hk,
+            "允许请求 PowerShell 命令",
+            "即便开启，每次执行前仍会弹出二次确认窗口",
+            badge="高危",
+        )
+        lay.addWidget(grp_hk)
+
+        by_cat: dict[str, list] = {}
+        for sk in REGISTRY.values():
+            by_cat.setdefault(sk.category, []).append(sk)
+
+        for cat_name, items in by_cat.items():
+            self._add_group_title(lay, f"技能分类 · {cat_name}")
+            grp = self._make_inset_group()
+            for sk in items:
+                sw = self._add_toggle_row(
+                    grp,
+                    sk.name,
+                    sk.description,
+                    badge="需确认" if sk.dangerous else "",
+                )
+                self._skill_switches[sk.name] = sw
+            lay.addWidget(grp)
+
+        self._add_group_title(lay, "自定义软件别名与搜索目录")
+        grp_ext = self._make_inset_group()
+        w_apps, l_apps = self._make_row_widget()
+        col_apps = QVBoxLayout()
+        col_apps.setSpacing(4)
+        col_apps.addWidget(QLabel("软件别名（每行：别名 = 路径或命令）", w_apps))
+        self.ed_custom_apps = QTextEdit(w_apps)
+        self.ed_custom_apps.setFixedHeight(78)
+        self.ed_custom_apps.setPlaceholderText("示例：\n代码 = code\n音乐 = C:\\Program Files\\CloudMusic\\cloudmusic.exe")
+        col_apps.addWidget(self.ed_custom_apps)
+        l_apps.addLayout(col_apps)
+        grp_ext.add_row(w_apps)
+
+        w_dirs, l_dirs = self._make_row_widget()
+        col_dirs = QVBoxLayout()
+        col_dirs.setSpacing(6)
+        dh = QHBoxLayout()
+        dh.addWidget(QLabel("额外搜索白名单目录", w_dirs))
+        dh.addStretch(1)
+        self.btn_add_dir = QPushButton(" 添加目录", w_dirs)
+        self.btn_add_dir.setProperty("class", "SoftBtn")
+        self.btn_add_dir.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_add_dir.clicked.connect(self._browse_extra_dir)
+        dh.addWidget(self.btn_add_dir)
+        col_dirs.addLayout(dh)
+        self.ed_extra_dirs = QTextEdit(w_dirs)
+        self.ed_extra_dirs.setFixedHeight(64)
+        self.ed_extra_dirs.setPlaceholderText("每行一个文件夹路径，默认已含桌面、文档和下载目录")
+        col_dirs.addWidget(self.ed_extra_dirs)
+        l_dirs.addLayout(col_dirs)
+        grp_ext.add_row(w_dirs)
+
+        lay.addWidget(grp_ext)
+        lay.addStretch(1)
+        return self._wrap_scroll(page)
+
+    # ================================================================
+    # Tab 5: 便签与计时
+    # ================================================================
+    def _build_notes_tab(self) -> QScrollArea:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(24, 20, 24, 20)
+        lay.setSpacing(12)
+
+        self._add_page_header(lay, "便签与计时", "随时新增待办事项、管理运行中的倒计时，并与真白对话同步。")
+
+        self._add_group_title(lay, "待办与随手便签")
+        grp_notes = self._make_inset_group()
+        w_add, l_add = self._make_row_widget()
+        self.ed_new_note = QLineEdit(w_add)
+        self.ed_new_note.setPlaceholderText("写一条新待办或备忘…")
+        self.ed_new_note.returnPressed.connect(self._add_note_from_ui)
+        self.btn_add_note = QPushButton(" 添加", w_add)
+        self.btn_add_note.setProperty("class", "PrimaryBtn")
+        self.btn_add_note.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_add_note.clicked.connect(self._add_note_from_ui)
+        self.btn_clear_done = QPushButton("清理已完成", w_add)
+        self.btn_clear_done.setProperty("class", "SoftBtn")
+        self.btn_clear_done.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_clear_done.clicked.connect(self._clear_done_notes)
+        l_add.addWidget(self.ed_new_note, 1)
+        l_add.addWidget(self.btn_add_note)
+        l_add.addWidget(self.btn_clear_done)
+        grp_notes.add_row(w_add)
+
+        w_list = QWidget(page)
+        self.notes_list_layout = QVBoxLayout(w_list)
+        self.notes_list_layout.setContentsMargins(12, 8, 12, 10)
+        self.notes_list_layout.setSpacing(6)
+        grp_notes.add_row(w_list)
+        lay.addWidget(grp_notes)
+
+        self._add_group_title(lay, "运行中的倒计时")
+        grp_t = self._make_inset_group()
+        w_tb, l_tb = self._make_row_widget()
+        btn_5m = QPushButton("+ 5 分钟小憩", w_tb)
+        btn_5m.setProperty("class", "SoftBtn")
+        btn_5m.clicked.connect(lambda: self._quick_start_timer(300, "5分钟小憩"))
+        btn_25m = QPushButton("+ 25 分钟番茄钟", w_tb)
+        btn_25m.setProperty("class", "SoftBtn")
+        btn_25m.clicked.connect(lambda: self._quick_start_timer(1500, "番茄钟"))
+        btn_cancel_all = QPushButton("全部取消", w_tb)
+        btn_cancel_all.setProperty("class", "SoftBtn")
+        btn_cancel_all.clicked.connect(self._cancel_all_timers)
+        l_tb.addWidget(btn_5m)
+        l_tb.addWidget(btn_25m)
+        l_tb.addStretch(1)
+        l_tb.addWidget(btn_cancel_all)
+        grp_t.add_row(w_tb)
+
+        w_tl = QWidget(page)
+        self.timers_list_layout = QVBoxLayout(w_tl)
+        self.timers_list_layout.setContentsMargins(12, 8, 12, 10)
+        self.timers_list_layout.setSpacing(6)
+        grp_t.add_row(w_tl)
+        lay.addWidget(grp_t)
+
+        self._add_group_title(lay, "数据目录")
+        grp_f = self._make_inset_group()
+        w_f, l_f = self._make_row_widget()
+        lbl_cfg = QLabel(str(CONFIG), w_f)
+        lbl_cfg.setProperty("class", "Muted")
+        lbl_cfg.setWordWrap(True)
+        self.btn_open_dir = QPushButton(" 打开目录", w_f)
+        self.btn_open_dir.setProperty("class", "SoftBtn")
+        self.btn_open_dir.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_open_dir.clicked.connect(lambda: os.startfile(str(CONFIG.parent)))
+        l_f.addWidget(lbl_cfg, 1)
+        l_f.addWidget(self.btn_open_dir)
+        grp_f.add_row(w_f)
+        lay.addWidget(grp_f)
+
+        lay.addStretch(1)
+        return self._wrap_scroll(page)
+
+    # ================================================================
+    # 数据加载、主题切换、测速与保存
+    # ================================================================
+    def _load_values(self):
+        c = self.config
+        self.sld_scale.setValue(int(round(float(c.get("scale", 1.0)) * 100)))
+        self.sld_opacity.setValue(int(round(float(c.get("opacity", 1.0)) * 100)))
+
+        fps = int(c.get("fps", 24) or 24)
+        self.seg_fps.setValue(fps if fps in (24, 16, 12) else 24)
+
+        self.sw_top.setChecked(bool(c.get("always_on_top", True)))
+        self.sw_lock.setChecked(bool(c.get("lock_position", False)))
+        self.sw_greeting.setChecked(bool(c.get("startup_greeting", True)))
+        self.sw_autostart.setChecked(_is_windows_autostart_enabled())
+
+        self.sw_wander.setChecked(bool(c.get("auto_wander", True)))
+        self.sw_context_sensing.setChecked(bool(c.get("context_sensing", True)))
+        amb = str(c.get("ambient_level", "medium") or "medium")
+        self.seg_ambient.setValue(amb if amb in ("off", "low", "medium", "high") else "medium")
+
+        sleep_mins = int(round(int(c.get("idle_to_sleep_seconds", 180)) / 60))
+        self.sld_sleep.setValue(max(0, min(30, sleep_mins)))
+        self.sld_break.setValue(max(0, min(120, int(c.get("break_minutes", 45)))))
+
+        prov = str(c.get("llm_provider", "ollama") or "ollama").lower()
+        self.seg_provider.setValue(prov if prov in ("ollama", "api", "offline") else "ollama")
+        self._select_provider(self.seg_provider.value())
+
+        self.ed_ollama_host.setText(str(c.get("ollama_host", "http://127.0.0.1:11434")))
+        self.ed_api_url.setText(str(c.get("llm_base_url", "")))
+        self.ed_api_key.setText(str(c.get("llm_api_key", "")))
+        cur_model = str(c.get("llm_model", "qwen2.5:3b") or "qwen2.5:3b")
+        if self.cmb_model.findText(cur_model) < 0:
+            self.cmb_model.addItem(cur_model)
+        self.cmb_model.setCurrentText(cur_model)
+
+        self.sw_think.setChecked(bool(c.get("llm_think", False)))
+        self.sld_temp.setValue(max(0, min(10, int(round(float(c.get("llm_temperature", 0.3)) * 10)))))
+        self.sld_mem.setValue(max(4, min(30, int(c.get("memory_turns", 12) or 12))))
+
+        pet_name = str(c.get("pet_name", "真白") or "真白")
+        self.ed_pet_name.setText(pet_name)
+        self.lbl_sidebar_name.setText(pet_name)
+
+        p_key = str(c.get("persona_preset", "cute") or "cute")
+        self.seg_persona.setValue(p_key if p_key in ("cute", "geek", "tsundere", "study", "custom") else "cute")
+        self.ed_custom_persona.setPlainText(str(c.get("custom_persona", "")))
+        self._on_persona_changed()
+
+        hk = str(c.get("global_hotkey", "Alt+Space") or "Alt+Space")
+        idx_hk = self.cmb_hotkey.findData(hk)
+        self.cmb_hotkey.setCurrentIndex(idx_hk if idx_hk >= 0 else 0)
+        self.sw_shell.setChecked(bool(c.get("allow_shell_skill", True)))
+
+        disabled = set(c.get("disabled_skills", []) or [])
+        for name, sw in self._skill_switches.items():
+            sw.setChecked(name not in disabled)
+
+        apps = c.get("custom_apps", {}) or {}
+        if isinstance(apps, dict):
+            self.ed_custom_apps.setPlainText("\n".join(f"{k} = {v}" for k, v in apps.items()))
+        dirs = c.get("extra_search_dirs", []) or []
+        if isinstance(dirs, list):
+            self.ed_extra_dirs.setPlainText("\n".join(str(x) for x in dirs))
+
+        self._refresh_notes_ui()
+        self._refresh_timers_ui()
+
+    def _select_theme(self, key: str):
+        self._theme_name = key
+        self._apply_theme(key)
+        if callable(self._on_live_preview):
+            self._on_live_preview({"theme": key})
+
+    def _apply_theme(self, key: str):
+        t = get_theme(key)
+        # 彻底隔绝 Windows 11 系统深色模式对 QPalette 与 ScrollArea viewport 的默认深黑背景穿透
+        pal = self.palette()
+        pal.setColor(QPalette.ColorRole.Window, QColor(t["bg"]))
+        pal.setColor(QPalette.ColorRole.Base, QColor(t["card"]))
+        pal.setColor(QPalette.ColorRole.AlternateBase, QColor(t["card_alt"]))
+        pal.setColor(QPalette.ColorRole.WindowText, QColor(t["text"]))
+        pal.setColor(QPalette.ColorRole.Text, QColor(t["text"]))
+        pal.setColor(QPalette.ColorRole.ButtonText, QColor(t["text"]))
+        self.setPalette(pal)
+        self.setAutoFillBackground(True)
+
+        self.setStyleSheet(build_dialog_qss(t))
+        for sa in self._scroll_areas:
+            vp = sa.viewport()
+            if vp is not None:
+                vp.setPalette(pal)
+                vp.setStyleSheet(f"QWidget#ScrollViewport {{ background-color: {t['bg']}; }}")
+        _sync_win_titlebar_theme(self.winId(), bool(t.get("is_dark")))
+
+        self._avatar_frame.setStyleSheet(
+            f"QFrame#AvatarRing {{ background-color: {t['card']}; border: 1.5px solid {t['border']}; border-radius: 42px; }}"
+        )
+        for sw in self._switches:
+            sw.set_colors(t["accent"], t["switch_off"])
+        for grp in self._inset_groups:
+            grp.apply_theme(t)
+        for seg in self._segments:
+            seg.apply_theme(t)
+        for card in self._action_cards:
+            card.set_selected(card.state_val == self._selected_action, t)
+        for tk, card in self._theme_cards.items():
+            if tk == key:
+                card.setStyleSheet(
+                    f"QFrame#ThemeCard {{ background: {t['accent_soft']}; border: 1.5px solid {t['accent']}; border-radius: 10px; }}"
+                )
+            else:
+                card.setStyleSheet(
+                    f"QFrame#ThemeCard {{ background: {t['card']}; border: 1px solid {t['border']}; border-radius: 10px; }}"
+                    f"QFrame#ThemeCard:hover {{ border-color: {t['accent']}; }}"
+                )
+
+        # 线性按钮图标同步主题颜色
+        self.btn_rand_anim.setIcon(make_icon("shuffle", t["text"], 14))
+        self.btn_idle_anim.setIcon(make_icon("home", t["text"], 14))
+        self.btn_toggle_key.setIcon(make_icon("eye", t["text_muted"], 14))
+        self.btn_probe.setIcon(make_icon("search", t["text"], 14))
+        self.btn_clear_mem.setIcon(make_icon("trash", t["text_muted"], 14))
+        self.btn_add_dir.setIcon(make_icon("folder", t["text"], 14))
+        self.btn_add_note.setIcon(make_icon("plus", "#FFFFFF", 14))
+        self.btn_open_dir.setIcon(make_icon("folder", t["text"], 14))
+
+        cur_tab = self.stack.currentIndex() if hasattr(self, "stack") else 0
+        for i, (icon_name, btn) in enumerate(self._nav_buttons):
+            active = i == cur_tab
+            btn.setIcon(make_icon(icon_name, t["accent"] if active else t["text_muted"], 15))
+
+    def _select_provider(self, pkey: str):
+        self._provider = pkey if pkey in ("ollama", "api", "offline") else "ollama"
+        is_ollama = self._provider == "ollama"
+        is_api = self._provider == "api"
+        self.ed_ollama_host.setEnabled(is_ollama)
+        self.ed_api_url.setEnabled(is_api)
+        self.ed_api_key.setEnabled(is_api)
+        self.cmb_model.setEnabled(self._provider != "offline")
+        self.btn_probe.setEnabled(self._provider != "offline")
+        status_text = {"ollama": "本地 Ollama 模式", "api": "外接 API 模式", "offline": "纯离线规则模式"}.get(self._provider, "")
+        self.lbl_sidebar_status.setText(status_text)
+
+    def _on_scale_changed(self, val: int):
+        if callable(self._on_live_preview):
+            self._on_live_preview({"scale": val / 100.0})
+
+    def _on_opacity_changed(self, val: int):
+        if callable(self._on_live_preview):
+            self._on_live_preview({"opacity": val / 100.0})
+
+    def _apply_api_preset(self, pdata: dict):
+        self.seg_provider.setValue("api")
+        self._select_provider("api")
+        self.ed_api_url.setText(pdata["base_url"])
+        self.cmb_model.setCurrentText(pdata["model"])
+        self.lbl_probe_result.setText(f"已填入 {pdata['label']} 地址与模型，请填写 API Key 后点「测试并拉取」。")
+
+    def _toggle_api_key_visibility(self):
+        if self.ed_api_key.echoMode() == QLineEdit.EchoMode.Password:
+            self.ed_api_key.setEchoMode(QLineEdit.EchoMode.Normal)
+        else:
+            self.ed_api_key.setEchoMode(QLineEdit.EchoMode.Password)
+
+    def _probe_llm(self):
+        if self._probe_worker is not None and self._probe_worker.isRunning():
+            return
+        self.btn_probe.setEnabled(False)
+        self.lbl_probe_result.setText("正在连接并拉取模型列表…")
+        host_or_url = self.ed_ollama_host.text().strip() if self._provider == "ollama" else self.ed_api_url.text().strip()
+        w = _ProbeWorker(
+            self._provider,
+            host_or_url,
+            self.ed_api_key.text().strip(),
+            self.cmb_model.currentText().strip(),
+            parent=self,
+        )
+        w.done.connect(self._on_probe_done)
+        w.finished.connect(lambda: setattr(self, "_probe_worker", None))
+        self._probe_worker = w
+        w.start()
+
+    def _on_probe_done(self, ok: bool, msg: str, models: list):
+        self.btn_probe.setEnabled(self._provider != "offline")
+        prefix = "[成功] " if ok else "[失败] "
+        self.lbl_probe_result.setText(prefix + msg)
+        if models:
+            cur = self.cmb_model.currentText().strip()
+            self.cmb_model.clear()
+            for m in models:
+                self.cmb_model.addItem(m)
+            if cur and cur in models:
+                self.cmb_model.setCurrentText(cur)
+            elif cur:
+                self.cmb_model.insertItem(0, cur)
+                self.cmb_model.setCurrentIndex(0)
+
+    def _on_persona_changed(self):
+        is_custom = self.seg_persona.value() == "custom"
+        self.ed_custom_persona.setEnabled(is_custom)
+
+    def _clear_agent_memory(self):
+        if self.agent is not None:
+            self.agent.clear_history()
+        self.lbl_footer_status.setText("已清空当前对话记忆。")
+
+    def _browse_extra_dir(self):
+        folder = QFileDialog.getExistingDirectory(self, "选择授权搜索文件夹")
+        if folder:
+            cur = [line.strip() for line in self.ed_extra_dirs.toPlainText().splitlines() if line.strip()]
+            if folder not in cur:
+                cur.append(folder)
+                self.ed_extra_dirs.setPlainText("\n".join(cur))
+
+    # ================================================================
+    # Tab 5 实时刷新（便签 + 计时器）
+    # ================================================================
+    def _clear_layout(self, lay: QVBoxLayout):
+        while lay.count():
+            item = lay.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.deleteLater()
+
+    def _refresh_notes_ui(self):
+        self._clear_layout(self.notes_list_layout)
+        if self.notes is None:
+            return
+        items = self.notes.list_notes(include_done=True)
+        if not items:
+            lbl = QLabel("还没有记录任何待办或便签。")
+            lbl.setProperty("class", "Muted")
+            self.notes_list_layout.addWidget(lbl)
+            return
+
+        t = get_theme(self._theme_name)
+        for it in items[:25]:
+            row_f = QFrame(self)
+            row_f.setObjectName("NoteRow")
+            row_f.setStyleSheet(
+                f"QFrame#NoteRow {{ background: {t['card_alt']}; border: 1px solid {t['border']}; border-radius: 7px; }}"
+            )
+            rl = QHBoxLayout(row_f)
+            rl.setContentsMargins(10, 6, 8, 6)
+            rl.setSpacing(8)
+            done = bool(it.get("done"))
+
+            btn_chk = QPushButton("", row_f)
+            btn_chk.setFixedSize(22, 22)
+            btn_chk.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn_chk.setStyleSheet("border: none; background: transparent;")
+            btn_chk.setIcon(make_icon("check" if done else "circle", t["success"] if done else t["text_muted"], 15))
+            btn_chk.clicked.connect(lambda _=False, nid=it["id"]: self._toggle_note(nid))
+
+            txt = QLabel(f"{it['content']}  ·  {it.get('created_at', '')}", row_f)
+            txt.setWordWrap(True)
+            if done:
+                txt.setStyleSheet(f"color: {t['text_muted']}; text-decoration: line-through;")
+
+            btn_del = QPushButton("", row_f)
+            btn_del.setFixedSize(24, 24)
+            btn_del.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn_del.setStyleSheet("border: none; background: transparent;")
+            btn_del.setIcon(make_icon("trash", t["text_muted"], 13))
+            btn_del.clicked.connect(lambda _=False, nid=it["id"]: self._delete_note(nid))
+
+            rl.addWidget(btn_chk)
+            rl.addWidget(txt, 1)
+            rl.addWidget(btn_del)
+            self.notes_list_layout.addWidget(row_f)
+
+    def _add_note_from_ui(self):
+        txt = self.ed_new_note.text().strip()
+        if not txt or self.notes is None:
+            return
+        self.notes.add_note(txt, kind="todo")
+        self.ed_new_note.clear()
+        self._refresh_notes_ui()
+
+    def _toggle_note(self, nid: str):
+        if self.notes:
+            self.notes.toggle_note(nid)
+            self._refresh_notes_ui()
+
+    def _delete_note(self, nid: str):
+        if self.notes:
+            self.notes.delete_note(nid)
+            self._refresh_notes_ui()
+
+    def _clear_done_notes(self):
+        if self.notes:
+            self.notes.clear_done()
+            self._refresh_notes_ui()
+
+    def _quick_start_timer(self, secs: int, label: str):
+        if self.timers is not None:
+            self.timers.add_timer(secs, label=label)
+            self._refresh_timers_ui()
+
+    def _cancel_all_timers(self):
+        if self.timers is not None:
+            self.timers.cancel_timer(None)
+            self._refresh_timers_ui()
+
+    def _refresh_timers_ui(self):
+        self._clear_layout(self.timers_list_layout)
+        if self.timers is None:
+            return
+        items = self.timers.list_timers()
+        if not items:
+            lbl = QLabel("当前没有运行中的倒计时。")
+            lbl.setProperty("class", "Muted")
+            self.timers_list_layout.addWidget(lbl)
+            return
+
+        t = get_theme(self._theme_name)
+        for it in items:
+            row_f = QFrame(self)
+            row_f.setObjectName("TimerRow")
+            row_f.setStyleSheet(
+                f"QFrame#TimerRow {{ background: {t['card_alt']}; border: 1px solid {t['border']}; border-radius: 7px; }}"
+            )
+            rl = QHBoxLayout(row_f)
+            rl.setContentsMargins(10, 6, 8, 6)
+            rl.setSpacing(8)
+            ic_lbl = QLabel(row_f)
+            ic_lbl.setPixmap(make_icon("clock", t["accent"], 14).pixmap(14, 14))
+            m, s = divmod(it["left"], 60)
+            lbl = QLabel(f"[{it['id']}] {it['label']}  —  {m:02d}:{s:02d}", row_f)
+            btn_stop = QPushButton("取消", row_f)
+            btn_stop.setProperty("class", "SoftBtn")
+            btn_stop.clicked.connect(
+                lambda _=False, tid=it["id"]: (self.timers.cancel_timer(tid), self._refresh_timers_ui())
+            )
+            rl.addWidget(ic_lbl)
+            rl.addWidget(lbl, 1)
+            rl.addWidget(btn_stop)
+            self.timers_list_layout.addWidget(row_f)
+
+    # ================================================================
+    # 收集表单并保存
+    # ================================================================
+    def _collect_settings(self) -> dict:
+        custom_apps: dict[str, str] = {}
+        for line in self.ed_custom_apps.toPlainText().splitlines():
+            s = line.strip()
+            if not s or ("=" not in s and "：" not in s):
+                continue
+            sep = "=" if "=" in s else "："
+            k, _, v = s.partition(sep)
+            if k.strip() and v.strip():
+                custom_apps[k.strip()] = v.strip()
+
+        extra_dirs = [line.strip() for line in self.ed_extra_dirs.toPlainText().splitlines() if line.strip()]
+        disabled_skills = [name for name, sw in self._skill_switches.items() if not sw.isChecked()]
+
+        return {
+            "theme": self._theme_name,
+            "scale": round(self.sld_scale.value() / 100.0, 2),
+            "opacity": round(self.sld_opacity.value() / 100.0, 2),
+            "fps": int(self.seg_fps.value() or 24),
+            "always_on_top": self.sw_top.isChecked(),
+            "lock_position": self.sw_lock.isChecked(),
+            "startup_greeting": self.sw_greeting.isChecked(),
+            "auto_wander": self.sw_wander.isChecked(),
+            "context_sensing": self.sw_context_sensing.isChecked(),
+            "ambient_level": str(self.seg_ambient.value() or "medium"),
+            "idle_to_sleep_seconds": int(self.sld_sleep.value()) * 60,
+            "break_minutes": int(self.sld_break.value()),
+            "llm_provider": self._provider,
+            "ollama_host": self.ed_ollama_host.text().strip() or "http://127.0.0.1:11434",
+            "llm_base_url": self.ed_api_url.text().strip(),
+            "llm_api_key": self.ed_api_key.text().strip(),
+            "llm_model": self.cmb_model.currentText().strip() or "qwen2.5:3b",
+            "llm_think": self.sw_think.isChecked(),
+            "llm_temperature": round(self.sld_temp.value() / 10.0, 2),
+            "memory_turns": int(self.sld_mem.value()),
+            "pet_name": self.ed_pet_name.text().strip() or "真白",
+            "persona_preset": str(self.seg_persona.value() or "cute"),
+            "custom_persona": self.ed_custom_persona.toPlainText().strip(),
+            "global_hotkey": str(self.cmb_hotkey.currentData() or "Alt+Space"),
+            "allow_shell_skill": self.sw_shell.isChecked(),
+            "disabled_skills": disabled_skills,
+            "custom_apps": custom_apps,
+            "extra_search_dirs": extra_dirs,
+        }
+
+    def _on_save_clicked(self):
+        new_data = self._collect_settings()
+        self.config.update(new_data)
+        self.config.save()
+        _set_windows_autostart(self.sw_autostart.isChecked())
+        self._saved_committed = True
+        self.lbl_footer_status.setText("设置已保存并生效。")
+        bus.emit(EVENT_CONFIG_CHANGED)
+        if callable(self._on_applied):
+            self._on_applied()
+        self.accept()
+
+    def reject(self):
+        if not self._saved_committed and callable(self._on_live_preview):
+            self._on_live_preview(
+                {
+                    "theme": self._initial_snapshot.get("theme", "snow_blue"),
+                    "scale": self._initial_snapshot.get("scale", 1.0),
+                    "opacity": self._initial_snapshot.get("opacity", 1.0),
+                }
+            )
+        super().reject()
+
+    def closeEvent(self, event):
+        if self._timer_refresh.isActive():
+            self._timer_refresh.stop()
+        if self._probe_worker is not None and self._probe_worker.isRunning():
+            self._probe_worker.wait(500)
+        super().closeEvent(event)

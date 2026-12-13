@@ -1,42 +1,242 @@
 {
-  "drag": {
-    "sheet": "drag_sheet.png",
-    "frame_width": 360,
-    "frame_height": 360,
+  "idle": {
+    "sheet": "idle_sheet.png",
+    "frame_width": 540,
+    "frame_height": 540,
     "columns": 12,
     "count": 144,
     "fps": 24,
     "loop": true,
     "next": null
   },
-  "happy": {
-    "sheet": "happy_sheet.png",
-    "frame_width": 360,
-    "frame_height": 360,
+  "sleepy": {
+    "sheet": "sleepy_sheet.png",
+    "frame_width": 540,
+    "frame_height": 540,
+    "columns": 12,
+    "count": 192,
+    "fps": 24,
+    "loop": false,
+    "next": "sleep"
+  },
+  "curious": {
+    "sheet": "curious_sheet.png",
+    "frame_width": 540,
+    "frame_height": 540,
     "columns": 12,
     "count": 144,
     "fps": 24,
     "loop": false,
     "next": "idle"
   },
-  "idle": {
-    "sheet": "idle_sheet.png",
-    "frame_width": 360,
-    "frame_height": 360,
+  "sleep": {
+    "sheet": "sleep_sheet.png",
+    "frame_width": 540,
+    "frame_height": 540,
+    "columns": 12,
+    "count": 192,
+    "fps": 24,
+    "loop": true,
+    "next": null
+  },
+  "shy": {
+    "sheet": "shy_sheet.png",
+    "frame_width": 540,
+    "frame_height": 540,
+    "columns": 12,
+    "count": 144,
+    "fps": 24,
+    "loop": false,
+    "next": "idle"
+  },
+  "happy": {
+    "sheet": "happy_sheet.png",
+    "frame_width": 540,
+    "frame_height": 540,
+    "columns": 12,
+    "count": 144,
+    "fps": 24,
+    "loop": false,
+    "next": "idle"
+  },
+  "angry": {
+    "sheet": "angry_sheet.png",
+    "frame_width": 540,
+    "frame_height": 540,
+    "columns": 12,
+    "count": 144,
+    "fps": 24,
+    "loop": false,
+    "next": "idle"
+  },
+  "surprised": {
+    "sheet": "surprised_sheet.png",
+    "frame_width": 540,
+    "frame_height": 540,
+    "columns": 12,
+    "count": 144,
+    "fps": 24,
+    "loop": false,
+    "next": "idle"
+  },
+  "sad": {
+    "sheet": "sad_sheet.png",
+    "frame_width": 540,
+    "frame_height": 540,
+    "columns": 12,
+    "count": 144,
+    "fps": 24,
+    "loop": false,
+    "next": "idle"
+  },
+  "thinking": {
+    "sheet": "thinking_sheet.png",
+    "frame_width": 540,
+    "frame_height": 540,
     "columns": 12,
     "count": 144,
     "fps": 24,
     "loop": true,
     "next": null
   },
-  "sleep": {
-    "sheet": "sleep_sheet.png",
-    "frame_width": 360,
-    "frame_height": 360,
+  "smug": {
+    "sheet": "smug_sheet.png",
+    "frame_width": 540,
+    "frame_height": 540,
     "columns": 12,
-    "count": 192,
+    "count": 144,
+    "fps": 24,
+    "loop": false,
+    "next": "idle"
+  },
+  "excited": {
+    "sheet": "excited_sheet.png",
+    "frame_width": 540,
+    "frame_height": 540,
+    "columns": 12,
+    "count": 144,
+    "fps": 24,
+    "loop": false,
+    "next": "idle"
+  },
+  "speaking": {
+    "sheet": "speaking_sheet.png",
+    "frame_width": 540,
+    "frame_height": 540,
+    "columns": 12,
+    "count": 144,
     "fps": 24,
     "loop": true,
     "next": null
+  },
+  "walk": {
+    "sheet": "walk_sheet.png",
+    "frame_width": 540,
+    "frame_height": 540,
+    "columns": 12,
+    "count": 144,
+    "fps": 24,
+    "loop": true,
+    "next": null
+  },
+  "run": {
+    "sheet": "run_sheet.png",
+    "frame_width": 540,
+    "frame_height": 540,
+    "columns": 12,
+    "count": 144,
+    "fps": 24,
+    "loop": true,
+    "next": null
+  },
+  "eat": {
+    "sheet": "eat_sheet.png",
+    "frame_width": 540,
+    "frame_height": 540,
+    "columns": 12,
+    "count": 144,
+    "fps": 24,
+    "loop": false,
+    "next": "idle"
+  },
+  "music": {
+    "sheet": "music_sheet.png",
+    "frame_width": 540,
+    "frame_height": 540,
+    "columns": 12,
+    "count": 144,
+    "fps": 24,
+    "loop": true,
+    "next": null
+  },
+  "drag": {
+    "sheet": "drag_sheet.png",
+    "frame_width": 540,
+    "frame_height": 540,
+    "columns": 12,
+    "count": 144,
+    "fps": 24,
+    "loop": true,
+    "next": null
+  },
+  "coding": {
+    "sheet": "coding_sheet.png",
+    "frame_width": 540,
+    "frame_height": 540,
+    "columns": 12,
+    "count": 144,
+    "fps": 24,
+    "loop": true,
+    "next": null
+  },
+  "wave": {
+    "sheet": "wave_sheet.png",
+    "frame_width": 540,
+    "frame_height": 540,
+    "columns": 12,
+    "count": 144,
+    "fps": 24,
+    "loop": false,
+    "next": "idle"
+  },
+  "stretch": {
+    "sheet": "stretch_sheet.png",
+    "frame_width": 540,
+    "frame_height": 540,
+    "columns": 12,
+    "count": 144,
+    "fps": 24,
+    "loop": false,
+    "next": "idle"
+  },
+  "drink_tea": {
+    "sheet": "drink_tea_sheet.png",
+    "frame_width": 540,
+    "frame_height": 540,
+    "columns": 12,
+    "count": 144,
+    "fps": 24,
+    "loop": false,
+    "next": "idle"
+  },
+  "read_book": {
+    "sheet": "read_book_sheet.png",
+    "frame_width": 540,
+    "frame_height": 540,
+    "columns": 12,
+    "count": 144,
+    "fps": 24,
+    "loop": true,
+    "next": null
+  },
+  "peekaboo": {
+    "sheet": "peekaboo_sheet.png",
+    "frame_width": 540,
+    "frame_height": 540,
+    "columns": 12,
+    "count": 144,
+    "fps": 24,
+    "loop": false,
+    "next": "idle"
   }
 }

@@ -1,4 +1,7 @@
-"""后台倒计时服务 —— 负责真正一秒一秒往下数，到点后往事件总线上发通知。"""
+"""后台多并发倒计时服务 —— 支持同时运行多个命名倒计时并跨线程安全调用。"""
+import threading
+from typing import Optional
+
 from PySide6.QtCore import QObject, QThread, QTimer, Signal
 
 from pet.core.event_bus import bus, EVENT_TIMER_DONE, EVENT_TIMER_TICK
@@ -6,80 +9,186 @@ from pet.core.logging import log
 
 
 class TimerService(QObject):
-    """专门管倒计时的后台小管家。继承 QObject 是为了让 Qt 定时器有个"家"可以依托。"""
+    """管理单条或多条并发命名倒计时，支持从 AgentWorker 子线程安全启动与取消。"""
 
-    _start_requested = Signal(int)
-    _cancel_requested = Signal()
+    _add_requested = Signal(str, int, str)
+    _cancel_requested = Signal(str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self._total_seconds = 0
-        self._remaining_seconds = 0
+        self._lock = threading.RLock()
+        self._seq = 0
+        self._timers: dict[str, dict] = {}
+        self._primary_id: Optional[str] = None
 
-        # 造一个每秒响一次的 Qt 闹钟；传入 self 表示"认 TimerService 当爹"，主服务销毁时它也自动跟着销毁
         self._tick_timer = QTimer(self)
-        self._tick_timer.setInterval(1000)  # 1000 毫秒 = 每 1 秒跳一次
+        self._tick_timer.setInterval(1000)
         self._tick_timer.timeout.connect(self._handle_tick)
 
-        # 允许后台 QThread 通过信号安全地把启动/取消闹钟的指令投递回主线程
-        self._start_requested.connect(self._start_in_owner_thread)
+        self._add_requested.connect(self._add_in_owner_thread)
         self._cancel_requested.connect(self._cancel_in_owner_thread)
 
-    # ---------------- 给外面查状态用的只读属性（加了 @property，像普通变量一样直接点出来看） ----------------
     @property
     def running(self) -> bool:
-        """查看现在是不是正在倒计时。"""
-        return self._tick_timer.isActive()
+        with self._lock:
+            return bool(self._timers) and self._tick_timer.isActive()
 
     @property
     def remaining(self) -> int:
-        """查看现在还剩几秒。"""
-        return self._remaining_seconds
+        with self._lock:
+            if not self._timers:
+                return 0
+            if self._primary_id and self._primary_id in self._timers:
+                return self._timers[self._primary_id]["left"]
+            first = next(iter(self._timers.values()))
+            return first["left"]
 
     @property
     def total(self) -> int:
-        """查看这次倒计时总共设了几秒。"""
-        return self._total_seconds
+        with self._lock:
+            if not self._timers:
+                return 0
+            if self._primary_id and self._primary_id in self._timers:
+                return self._timers[self._primary_id]["total"]
+            first = next(iter(self._timers.values()))
+            return first["total"]
 
-    # ---------------- 给外面控制倒计时的按钮 ----------------
-    def start(self, seconds: int):
-        """开始一个新倒计时（支持从主线程或 AgentWorker 子线程安全调用）。"""
+    def start(self, seconds: int, label: str = "倒计时"):
+        """兼容老接口：启动或重置主倒计时。"""
         secs = max(1, int(seconds))
+        with self._lock:
+            self._timers["default"] = {
+                "id": "default",
+                "label": label or "倒计时",
+                "total": secs,
+                "left": secs,
+            }
+            self._primary_id = "default"
         if QThread.currentThread() is self.thread():
-            self._start_in_owner_thread(secs)
+            if not self._tick_timer.isActive():
+                self._tick_timer.start()
+            log.info("【倒计时服务】已启动: %s (%s 秒)", label, secs)
         else:
-            self._start_requested.emit(secs)
+            self._add_requested.emit("default", secs, label or "倒计时")
 
-    def _start_in_owner_thread(self, seconds: int):
-        self._total_seconds = max(1, int(seconds))
-        self._remaining_seconds = self._total_seconds
-        # 启动每秒滴滴答答的闹钟
-        self._tick_timer.start()
-        log.info("【倒计时服务】已成功启动: 总计 %s 秒", self._total_seconds)
+    def add_timer(self, seconds: int, label: str = "倒计时") -> str:
+        """新增一条并发命名倒计时，返回 timer_id。"""
+        secs = max(1, int(seconds))
+        clean_label = (label or "倒计时").strip() or "倒计时"
+        with self._lock:
+            self._seq += 1
+            timer_id = f"t{self._seq}"
+            self._timers[timer_id] = {
+                "id": timer_id,
+                "label": clean_label,
+                "total": secs,
+                "left": secs,
+            }
+            if self._primary_id is None or self._primary_id not in self._timers:
+                self._primary_id = timer_id
+
+        if QThread.currentThread() is self.thread():
+            if not self._tick_timer.isActive():
+                self._tick_timer.start()
+            log.info("【倒计时服务】已新增 %s: %s (%s 秒)", timer_id, clean_label, secs)
+        else:
+            self._add_requested.emit(timer_id, secs, clean_label)
+        return timer_id
+
+    def _add_in_owner_thread(self, timer_id: str, seconds: int, label: str):
+        with self._lock:
+            if timer_id not in self._timers:
+                self._timers[timer_id] = {
+                    "id": timer_id,
+                    "label": label,
+                    "total": max(1, int(seconds)),
+                    "left": max(1, int(seconds)),
+                }
+            if self._primary_id is None:
+                self._primary_id = timer_id
+        if not self._tick_timer.isActive():
+            self._tick_timer.start()
+        log.info("【倒计时服务】已启动 %s: %s (%s 秒)", timer_id, label, seconds)
+
+    def list_timers(self) -> list[dict]:
+        """返回当前所有运行中的倒计时快照列表。"""
+        with self._lock:
+            return [dict(item) for item in self._timers.values()]
+
+    def cancel_timer(self, timer_id: Optional[str] = None) -> bool:
+        """取消指定 timer_id；传入 None 时取消全部。"""
+        with self._lock:
+            if not self._timers:
+                return False
+            if timer_id is None:
+                key = "__ALL__"
+                self._timers.clear()
+                self._primary_id = None
+            elif timer_id in self._timers:
+                key = timer_id
+                self._timers.pop(timer_id, None)
+                if self._primary_id == timer_id:
+                    self._primary_id = next(iter(self._timers), None)
+            else:
+                return False
+
+        if QThread.currentThread() is self.thread():
+            self._cancel_in_owner_thread(key)
+        else:
+            self._cancel_requested.emit(key)
+        return True
 
     def cancel(self):
-        """中途取消倒计时，把剩下的秒数清零。"""
-        if QThread.currentThread() is self.thread():
-            self._cancel_in_owner_thread()
-        else:
-            self._cancel_requested.emit()
+        """兼容老接口：取消所有倒计时。"""
+        self.cancel_timer(None)
 
-    def _cancel_in_owner_thread(self):
-        if self._tick_timer.isActive():
+    def _cancel_in_owner_thread(self, key: str):
+        with self._lock:
+            if key == "__ALL__":
+                self._timers.clear()
+                self._primary_id = None
+            elif key in self._timers:
+                self._timers.pop(key, None)
+            should_stop = not self._timers
+        if should_stop and self._tick_timer.isActive():
             self._tick_timer.stop()
-            self._remaining_seconds = 0
-            log.info("【倒计时服务】任务已被主动取消")
+        log.info("【倒计时服务】已取消计时 (%s)", key)
 
-    # ---------------- 内部方法：闹钟每响一次就减 1 秒 ----------------
     def _handle_tick(self):
-        """每过 1 秒，Qt 会自动跑一次这个函数。"""
-        self._remaining_seconds -= 1
+        done_items: list[dict] = []
+        primary_snap: Optional[dict] = None
+        with self._lock:
+            for tid, item in list(self._timers.items()):
+                item["left"] -= 1
+                if item["left"] <= 0:
+                    done_items.append(dict(item))
+                    self._timers.pop(tid, None)
+            if self._primary_id and self._primary_id in self._timers:
+                primary_snap = dict(self._timers[self._primary_id])
+            elif self._timers:
+                first_id = next(iter(self._timers))
+                self._primary_id = first_id
+                primary_snap = dict(self._timers[first_id])
+            else:
+                self._primary_id = None
+            empty = not self._timers
 
-        # 广播"走了一秒"（以后想在界面显示"还剩 xx 秒"就直接监听这个事件）
-        bus.emit(EVENT_TIMER_TICK, left=self._remaining_seconds, total=self._total_seconds)
+        if primary_snap is not None:
+            bus.emit(
+                EVENT_TIMER_TICK,
+                left=primary_snap["left"],
+                total=primary_snap["total"],
+                label=primary_snap["label"],
+            )
 
-        # 数到 0 秒就停表，大喊一声"时间到啦！"
-        if self._remaining_seconds <= 0:
+        if empty and self._tick_timer.isActive():
             self._tick_timer.stop()
-            log.info("【倒计时服务】计时结束: 触发完成事件 (%s 秒)", self._total_seconds)
-            bus.emit(EVENT_TIMER_DONE, seconds=self._total_seconds)
+
+        for item in done_items:
+            log.info("【倒计时服务】计时结束: %s (%s 秒)", item["label"], item["total"])
+            bus.emit(
+                EVENT_TIMER_DONE,
+                seconds=item["total"],
+                label=item["label"],
+                timer_id=item["id"],
+            )

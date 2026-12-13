@@ -1,12 +1,47 @@
-"""大模型对话客户端 —— 纯标准库 urllib 实现，同时支持本地 Ollama（兼容 Qwen2.5/3/3.5/4）与 OpenAI 兼容外接 API。"""
+"""大模型对话客户端 —— 纯标准库 urllib 实现，支持本地 Ollama、多平台 OpenAI 兼容 API 与连接探测。"""
 import json
 import os
 import re
+import time
 import urllib.error
 import urllib.request
 from typing import Dict, List, Optional, Tuple
 
 from pet.core.logging import log, log_swallowed
+
+
+API_PRESETS = {
+    "deepseek": {
+        "label": "DeepSeek 深度求索",
+        "base_url": "https://api.deepseek.com/v1",
+        "model": "deepseek-chat",
+    },
+    "dashscope": {
+        "label": "通义百炼 (DashScope)",
+        "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        "model": "qwen-plus",
+    },
+    "siliconflow": {
+        "label": "硅基流动 (SiliconFlow)",
+        "base_url": "https://api.siliconflow.cn/v1",
+        "model": "Qwen/Qwen2.5-7B-Instruct",
+    },
+    "kimi": {
+        "label": "Kimi (Moonshot)",
+        "base_url": "https://api.moonshot.cn/v1",
+        "model": "moonshot-v1-8k",
+    },
+    "zhipu": {
+        "label": "智谱清言 (GLM)",
+        "base_url": "https://open.bigmodel.cn/api/paas/v4",
+        "model": "glm-4-flash",
+    },
+    "openai": {
+        "label": "OpenAI 官方 / 中转",
+        "base_url": "https://api.openai.com/v1",
+        "model": "gpt-4o-mini",
+    },
+}
 
 
 def _qwen_version_key(name: str) -> Tuple[float, ...]:
@@ -25,7 +60,7 @@ def _qwen_version_key(name: str) -> Tuple[float, ...]:
 
 
 class OllamaLLM:
-    """专门连接电脑本地 Ollama 服务的客户端，支持多轮聊天及新版 Qwen 自动匹配。"""
+    """专门连接电脑本地 Ollama 服务的客户端，支持多轮聊天与新版 Qwen 自动匹配。"""
 
     def __init__(
         self,
@@ -39,14 +74,29 @@ class OllamaLLM:
         self.timeout = timeout
         self.think = think
 
-    def is_available(self) -> bool:
-        """开机敲门测试：看看本地 Ollama 到底开没开，并智能匹配已安装的 Qwen 模型。"""
-        try:
-            req_url = f"{self.host}/api/tags"
-            with urllib.request.urlopen(req_url, timeout=3) as response:
-                data = json.loads(response.read().decode("utf-8"))
+    def list_models(self) -> List[str]:
+        """拉取本机 Ollama 已下载的模型名列表。"""
+        req_url = f"{self.host}/api/tags"
+        with urllib.request.urlopen(req_url, timeout=3) as response:
+            data = json.loads(response.read().decode("utf-8"))
+        return [m.get("name", "") for m in data.get("models", []) if m.get("name")]
 
-            available_names = [m.get("name", "") for m in data.get("models", []) if m.get("name")]
+    def test_connection(self) -> Tuple[bool, str, List[str]]:
+        """检测 Ollama 服务连通性与响应延迟。"""
+        t0 = time.monotonic()
+        try:
+            models = self.list_models()
+            ms = int((time.monotonic() - t0) * 1000)
+            if not models:
+                return True, f"已连上 Ollama（{ms}ms），但本地还没有下载任何模型。", []
+            return True, f"连接成功！（{ms}ms，发现 {len(models)} 个本地模型）", models
+        except Exception as exc:
+            return False, f"连不上 Ollama（{self.host}）：{exc}", []
+
+    def is_available(self) -> bool:
+        """开机敲门测试：看看本地 Ollama 开没开，并智能匹配已安装的 Qwen 模型。"""
+        try:
+            available_names = self.list_models()
             base_model_name = self.model.split(":")[0]
 
             matched: Optional[str] = None
@@ -83,22 +133,18 @@ class OllamaLLM:
             return json.loads(response.read().decode("utf-8"))
 
     def chat(self, messages: List[Dict[str, str]], temperature: float = 0.0) -> Optional[str]:
-        """把聊天记录发给本地 Ollama 拿回一条回复；如果网络不通或超时就返回 None。"""
         payload = {
             "model": self.model,
             "messages": messages,
             "stream": False,
             "think": self.think,
-            "options": {
-                "temperature": temperature,
-            },
+            "options": {"temperature": temperature},
         }
 
         try:
             try:
                 resp_json = self._post_chat(payload)
             except urllib.error.HTTPError as http_exc:
-                # 兼容旧版 Ollama 不认识 think 字段返回 400 的情况
                 if http_exc.code == 400 and "think" in payload:
                     fallback_payload = dict(payload)
                     fallback_payload.pop("think", None)
@@ -106,8 +152,7 @@ class OllamaLLM:
                 else:
                     raise
 
-            content = (resp_json.get("message") or {}).get("content", "")
-            return content
+            return (resp_json.get("message") or {}).get("content", "")
         except Exception as exc:
             log_swallowed("llm.chat_request", exc)
             return None
@@ -123,15 +168,52 @@ class OpenAICompatibleLLM:
         self.timeout = timeout
         if self.base_url.endswith("/chat/completions"):
             self.endpoint = self.base_url
+            self.models_endpoint = self.base_url[:-len("/chat/completions")] + "/models"
         else:
             self.endpoint = f"{self.base_url}/chat/completions"
+            self.models_endpoint = f"{self.base_url}/models"
 
     def is_available(self) -> bool:
-        """检查外接 API 所需的基础地址、密钥和模型名是否已配置齐全。"""
         return bool(self.base_url and self.api_key and self.model)
 
+    def list_models(self) -> List[str]:
+        if not self.base_url or not self.api_key:
+            return []
+        req = urllib.request.Request(
+            self.models_endpoint,
+            headers={"Authorization": f"Bearer {self.api_key}"},
+            method="GET",
+        )
+        with urllib.request.urlopen(req, timeout=8) as response:
+            data = json.loads(response.read().decode("utf-8"))
+        items = data.get("data", [])
+        if isinstance(items, list):
+            return [str(it.get("id", "")) for it in items if isinstance(it, dict) and it.get("id")]
+        return []
+
+    def test_connection(self) -> Tuple[bool, str, List[str]]:
+        if not self.base_url or not self.api_key:
+            return False, "请先填写 API Base URL 和 API Key 哦。", []
+        t0 = time.monotonic()
+        models: List[str] = []
+        try:
+            models = self.list_models()
+            if models:
+                ms = int((time.monotonic() - t0) * 1000)
+                return True, f"连接成功！（{ms}ms，拉取到 {len(models)} 个可用模型）", models[:40]
+        except Exception:
+            pass
+
+        if not self.model:
+            return False, "接口未返回模型列表，请手动填写模型名称后再测试。", []
+
+        reply = self.chat([{"role": "user", "content": "hi"}], temperature=0.0)
+        ms = int((time.monotonic() - t0) * 1000)
+        if reply is not None:
+            return True, f"对话测试通过！（模型 {self.model}，耗时 {ms}ms）", models
+        return False, "无法通过外接 API 获取回复，请检查 Base URL、API Key 或模型名称。", []
+
     def chat(self, messages: List[Dict[str, str]], temperature: float = 0.0) -> Optional[str]:
-        """向 OpenAI 兼容接口发送聊天补全请求；任何异常均记录日志并返回 None。"""
         if not self.is_available():
             return None
 
@@ -171,6 +253,9 @@ class OpenAICompatibleLLM:
 def create_llm(config):
     """按环境变量（优先）或本地配置工厂创建对应的 LLM 客户端实例。"""
     provider = (os.getenv("PET_LLM_PROVIDER") or config.get("llm_provider", "ollama") or "ollama").strip().lower()
+    if provider in ("offline", "none", "rules"):
+        return None
+
     model = (os.getenv("PET_LLM_MODEL") or config.get("llm_model", "qwen2.5:3b") or "qwen2.5:3b").strip()
 
     if provider in ("api", "openai", "openai_compatible"):

@@ -1,0 +1,396 @@
+"""测试 v2.0 全面升级：24 动作状态机、LRU 素材、多倒计时、便签、新技能、多步 Agent 与 Qt UI。"""
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from PySide6.QtGui import QPixmap
+from PySide6.QtWidgets import QApplication
+
+import pet.skills.builtin  # noqa: F401
+from pet.agent.agent import Agent, AgentResponse, build_system_prompt
+from pet.agent.llm import OllamaLLM, create_llm
+from pet.agent.parser import parse_tool_call
+from pet.core.asset_manager import AnimationClip, AssetManager
+from pet.core.behavior import BehaviorManager
+from pet.core.config import Config
+from pet.core.state_machine import PetState, STATE_META, StateMachine
+from pet.paths import MANIFEST
+from pet.services.hotkey_service import parse_hotkey_spec
+from pet.services.notes_service import NotesService
+from pet.services.timer_service import TimerService
+from pet.skills.base import REGISTRY, execute, skill_list_text
+from pet.skills.builtin.files import _search_in_roots
+from pet.ui.bubble import Bubble, ConfirmBubble
+from pet.ui.chat_input import ChatHistoryPopup, ChatInputBar
+from pet.ui.path_links import make_path_token, open_path_in_explorer, render_rich_html, strip_path_links
+from pet.ui.pet_window import PetWindow
+from pet.ui.settings_dialog import SettingsDialog
+
+
+def _ensure_qapp():
+    app = QApplication.instance()
+    if app is None:
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        app = QApplication([])
+    return app
+
+
+class TestAnimationsAndLRU(unittest.TestCase):
+    def test_all_24_states_in_manifest_and_meta(self):
+        manifest = json.loads(Path(MANIFEST).read_text(encoding="utf-8"))
+        self.assertEqual(len(PetState), 24)
+        for st in PetState:
+            self.assertIn(st, STATE_META)
+            self.assertIn(st.value, manifest, f"animations.json 缺少状态 {st.value}")
+
+    def test_state_machine_sleepy_and_theater_force(self):
+        sm = StateMachine(PetState.IDLE)
+        self.assertTrue(sm.to(PetState.SLEEPY))
+        self.assertTrue(sm.to(PetState.SLEEP))
+        self.assertFalse(sm.to(PetState.HAPPY))
+        self.assertTrue(sm.force_to(PetState.CODING))
+        self.assertEqual(sm.state, PetState.CODING)
+
+    def test_asset_manager_lru_keeps_idle_and_previews(self):
+        _ensure_qapp()
+        am = AssetManager(max_cached_clips=3)
+        am.preload(["idle", "wave", "happy", "eat"])
+        self.assertIn("idle", am._cache)
+        self.assertLessEqual(len(am._cache), 3)
+
+        thumb = am.get_preview_pixmap("wave", size=48)
+        self.assertIsNotNone(thumb)
+        self.assertFalse(thumb.isNull())
+        self.assertEqual(thumb.devicePixelRatio(), 2.0)
+        self.assertLessEqual(thumb.width() / thumb.devicePixelRatio(), 48)
+
+
+class TestServicesV2(unittest.TestCase):
+    def test_multi_concurrent_timers(self):
+        _ensure_qapp()
+        svc = TimerService()
+        t1 = svc.add_timer(15, "泡面")
+        t2 = svc.add_timer(30, "番茄")
+        items = svc.list_timers()
+        self.assertEqual(len(items), 2)
+        self.assertTrue(svc.cancel_timer(t1))
+        self.assertEqual([x["id"] for x in svc.list_timers()], [t2])
+        svc.cancel()
+        self.assertEqual(svc.list_timers(), [])
+
+    def test_notes_service_crud_and_persistence(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "notes.json"
+            ns = NotesService(p)
+            a = ns.add_note("买牛奶", kind="todo")
+            ns.add_note("准备代码整理", kind="note")
+            self.assertEqual(len(ns.list_notes()), 2)
+
+            done_item = ns.complete_note("买牛奶")
+            self.assertIsNotNone(done_item)
+            self.assertTrue(done_item["done"])
+            self.assertEqual(len(ns.list_notes(include_done=False)), 1)
+
+            ns2 = NotesService(p)
+            self.assertEqual(len(ns2.list_notes(include_done=True)), 2)
+            self.assertTrue(ns2.delete_note(a["id"]))
+            self.assertEqual(len(ns2.list_notes(include_done=True)), 1)
+
+    def test_hotkey_parser(self):
+        self.assertIsNotNone(parse_hotkey_spec("Alt+Space"))
+        self.assertIsNotNone(parse_hotkey_spec("Ctrl+Alt+P"))
+        self.assertIsNone(parse_hotkey_spec("关闭"))
+
+
+class TestExpandedSkills(unittest.TestCase):
+    def test_safe_calculator(self):
+        r1 = execute("calculate", {"expression": "(12 + 8) * 3"})
+        self.assertTrue(r1.ok)
+        self.assertIn("60", r1.message)
+
+        r2 = execute("calculate", {"expression": "sqrt(144)"})
+        self.assertTrue(r2.ok)
+        self.assertIn("12", r2.message)
+
+        r3 = execute("calculate", {"expression": "9 ** 99999"})
+        self.assertIn("太大", r3.message)
+
+    def test_open_url_and_custom_app(self):
+        with patch("webbrowser.open") as mock_open:
+            r = execute("open_url", {"target": "Python 教程", "engine": "bilibili"})
+            self.assertTrue(r.ok)
+            mock_open.assert_called_once()
+            self.assertIn("search.bilibili.com", mock_open.call_args[0][0])
+
+        cfg = Config(r"C:\non_existent_v2_cfg.json")
+        cfg.set("custom_apps", {"笔记工具": r"C:\Apps\Obsidian.exe"})
+        with patch("os.startfile") as mock_start:
+            r_app = execute("open_app", {"name": "笔记工具"}, ctx={"config": cfg})
+            self.assertTrue(r_app.ok)
+            mock_start.assert_called_once_with(r"C:\Apps\Obsidian.exe")
+
+        with patch("webbrowser.open") as mock_wb:
+            r_typo = execute("open_app", {"name": "游览器"}, ctx={"config": cfg})
+            self.assertTrue(r_typo.ok)
+            mock_wb.assert_called_once_with("https://www.bing.com")
+
+    def test_clipboard_skills_mocked(self):
+        with patch("pet.skills.builtin.clipboard._read_clipboard_text", return_value="Hello Shirone"):
+            r = execute("read_clipboard", {})
+            self.assertTrue(r.ok)
+            self.assertIn("Hello Shirone", r.message)
+
+        with patch("pet.skills.builtin.clipboard._write_clipboard_text") as mock_w:
+            r2 = execute("write_clipboard", {"text": "测试写入"})
+            self.assertTrue(r2.ok)
+            mock_w.assert_called_once_with("测试写入")
+
+    def test_shell_and_power_require_confirmation_and_respect_config(self):
+        r_power = execute("system_power", {"action": "sleep"})
+        self.assertFalse(r_power.ok)
+        self.assertTrue(r_power.need_confirm)
+
+        r_sh = execute("run_command", {"command": "echo hi"})
+        self.assertFalse(r_sh.ok)
+        self.assertTrue(r_sh.need_confirm)
+
+        cfg = Config(r"C:\non_existent_v2_cfg.json")
+        cfg.set("allow_shell_skill", False)
+        r_blocked = execute("run_command", {"command": "echo hi"}, ctx={"config": cfg}, confirmed=True)
+        self.assertFalse(r_blocked.ok)
+        self.assertIn("关闭", r_blocked.message)
+
+        cfg.set("disabled_skills", ["calculate"])
+        self.assertNotIn("calculate(", skill_list_text(cfg))
+        r_dis = execute("calculate", {"expression": "1+1"}, ctx={"config": cfg})
+        self.assertFalse(r_dis.ok)
+
+
+class TestAgentV2(unittest.TestCase):
+    def test_offline_provider_and_persona_prompt(self):
+        cfg = Config(r"C:\non_existent_v2_cfg.json")
+        cfg.set("llm_provider", "offline")
+        self.assertIsNone(create_llm(cfg))
+
+        cfg.set("persona_preset", "geek")
+        cfg.set("pet_name", "真白Pro")
+        sp = build_system_prompt(cfg)
+        self.assertIn("真白Pro", sp)
+        self.assertIn("calculate(", sp)
+
+    def test_agent_summarize_tool_result_and_confirm_button(self):
+        calls = []
+
+        class FakeTwoStepLLM:
+            def chat(self, messages, temperature=0.0):
+                calls.append(messages[-1]["content"])
+                if len(calls) == 1:
+                    return '{"tool": "read_clipboard", "args": {}}'
+                return "主人剪贴板里是一段 Python 代码报错摘要哦~"
+
+        with patch("pet.skills.builtin.clipboard._read_clipboard_text", return_value="ZeroDivisionError: division by zero"):
+            ag = Agent(llm=FakeTwoStepLLM(), ctx={})
+            resp = ag.handle_rich("帮我看看剪贴板")
+            self.assertIsInstance(resp, AgentResponse)
+            self.assertEqual(resp.text, "主人剪贴板里是一段 Python 代码报错摘要哦~")
+            self.assertEqual(len(calls), 2)
+
+        class FakeShellLLM:
+            def chat(self, messages, temperature=0.0):
+                return '{"tool": "run_command", "args": {"command": "Get-Date"}}'
+
+        ag2 = Agent(llm=FakeShellLLM(), ctx={})
+        resp2 = ag2.handle_rich("跑一下 Get-Date")
+        self.assertIsNotNone(resp2.pending_confirm)
+        cancel_resp = ag2.confirm_pending(False)
+        self.assertIn("取消", cancel_resp.text)
+
+    def test_offline_rules_extended(self):
+        with tempfile.TemporaryDirectory() as td:
+            ns = NotesService(Path(td) / "n.json")
+            ag = Agent(llm=None, ctx={"notes": ns})
+            self.assertIn("42", ag.handle("算一下 6 * 7"))
+            self.assertIn("记在小本本", ag.handle("记一下 周五买咖啡"))
+            self.assertIn("周五买咖啡", ag.handle("查看我的待办"))
+            with patch("webbrowser.open") as mock_wb:
+                r_browser = ag.handle("打开游览器")
+                self.assertIn("游览器", r_browser)
+                mock_wb.assert_called_once_with("https://www.bing.com")
+
+
+class TestUIOffscreenSmoke(unittest.TestCase):
+    def test_widgets_and_settings_dialog_render(self):
+        _ensure_qapp()
+        cfg = Config(r"C:\non_existent_v2_cfg.json")
+        am = AssetManager(max_cached_clips=4)
+        am.preload(["idle", "wave"])
+
+        win = PetWindow(fps=24)
+        win.play_clip(am.get("idle"))
+        self.assertEqual(win.width(), 360)
+        self.assertEqual(win.height(), 360)
+        win.set_scale(0.8)
+        win.set_flipped(True)
+        win.set_opacity(0.9)
+        win.set_lock_position(True)
+        self.assertFalse(win._is_on_character(win.rect().topLeft()))
+
+        # 验证真实时钟帧步进不慢放
+        import time
+        win._clip_start_ts = time.monotonic() - 0.5
+        win._next_frame()
+        self.assertGreaterEqual(win._idx, 10)
+
+        bub = Bubble()
+        bub.set_theme("midnight")
+        bub.show_text("测试多主题气泡显示", 2000)
+        cb = ConfirmBubble()
+        cb.set_theme("sakura")
+        cb.ask("确定执行吗？", lambda ok: None)
+
+        bar = ChatInputBar()
+        bar.set_theme("snow_blue")
+        bar.set_ai_status("online", "在线")
+        hist = ChatHistoryPopup()
+        hist.set_history([{"role": "user", "text": "你好", "time": "12:00"}])
+
+        with tempfile.TemporaryDirectory() as td:
+            ns = NotesService(Path(td) / "notes.json")
+            ns.add_note("测试待办")
+            ts = TimerService(win)
+            ts.add_timer(60, "测试")
+            ag = Agent(llm=None, ctx={"notes": ns, "timer": ts, "config": cfg})
+
+            dlg = SettingsDialog(config=cfg, asset_manager=am, notes_service=ns, timer_service=ts, agent=ag)
+            for idx in range(5):
+                dlg.switch_tab(idx)
+            dlg._filter_theater_cards("情绪反应")
+            self.assertEqual(len([c for c in dlg._action_cards if not c.isHidden()]), 8)
+            dlg._select_theme("midnight")
+            collected = dlg._collect_settings()
+            self.assertEqual(collected["theme"], "midnight")
+            self.assertEqual(collected["pet_name"], "真白")
+            self.assertIn("scale", collected)
+
+            # 验证浅色主题显式覆盖 Viewport 背景，不被系统深色模式污染
+            from PySide6.QtGui import QPalette
+            dlg._select_theme("snow_blue")
+            vp_hex = dlg._scroll_areas[0].viewport().palette().color(QPalette.ColorRole.Window).name().lower()
+            self.assertEqual(vp_hex, "#f7f8fa")
+
+            ts.cancel()
+            dlg.close()
+        bub.close()
+        cb.close()
+        bar.close()
+        hist.close()
+        win.close()
+
+
+class TestV21SearchLinksParserAndSensing(unittest.TestCase):
+    def test_bfs_search_finds_nested_folder_past_large_sibling(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            big_sibling = root / "Agent" / "deep"
+            big_sibling.mkdir(parents=True)
+            for i in range(3000):
+                (big_sibling / f"dummy_{i}.txt").write_text("x", encoding="utf-8")
+
+            target_dir = root / "文档" / "java作业"
+            target_dir.mkdir(parents=True)
+
+            hits, scanned = _search_in_roots("java作业", [root], include_dirs=True, include_files=True)
+            self.assertIn(target_dir, hits)
+            self.assertLess(scanned, 4000)
+
+            cfg = Config(r"C:\non_existent_v2_cfg.json")
+            cfg.set("extra_search_dirs", [str(root)])
+            with patch("pet.skills.builtin.files._get_safe_roots", return_value=[root]):
+                res = execute("search_files", {"keyword": "java作业"}, ctx={"config": cfg})
+                self.assertTrue(res.ok)
+                self.assertIn("[[petpath:", res.message)
+                self.assertIn("java作业", res.message)
+
+    def test_path_links_render_strip_and_explorer_dispatch(self):
+        _ensure_qapp()
+        with tempfile.TemporaryDirectory() as td:
+            folder = Path(td) / "java作业"
+            folder.mkdir()
+            file_p = folder / "Main.java"
+            file_p.write_text("class Main {}", encoding="utf-8")
+
+            tok = make_path_token(folder, "[文件夹] java作业")
+            msg = f"找到目录：\n• {tok}"
+            plain = strip_path_links(msg)
+            self.assertNotIn("[[petpath:", plain)
+            self.assertIn(str(folder), plain)
+
+            rich = render_rich_html(msg, "#4F6DF5", "#1F2937")
+            self.assertIn('href="petpath://', rich)
+
+            with patch("os.startfile") as mock_start:
+                self.assertTrue(open_path_in_explorer(f"petpath://{folder}"))
+                mock_start.assert_called_once_with(str(folder))
+
+            with patch("subprocess.Popen") as mock_popen:
+                self.assertTrue(open_path_in_explorer(str(file_p)))
+                mock_popen.assert_called_once_with(["explorer", "/select,", str(file_p)])
+
+            bub = Bubble()
+            bub.show_text(msg, 2000)
+            self.assertEqual(bub._plain_text, plain)
+            self.assertIn("petpath://", bub._label.text())
+            bub.close()
+
+    def test_parser_rejects_false_positive_chat_json(self):
+        names = list(REGISTRY.keys())
+        false_positives = [
+            '{"name": "真白", "mood": "开心"}',
+            '{"tool": "nonexistent_magic_skill", "args": {}}',
+            "如果你好奇怎么配置格式的话，\n通常只需要写像这样一行文本：\n"
+            + '{"tool": "open_app", "args": {"name": "微信"}}'
+            + "\n这就是标准示范啦~",
+            "在刚刚的学习说明里，我们介绍过怎么使用 tool: open_app 来打开软件，" + ("x" * 70),
+        ]
+        for raw in false_positives:
+            with self.subTest(raw=raw):
+                t_name, t_args = parse_tool_call(raw, names)
+                self.assertIsNone(t_name)
+                self.assertEqual(t_args, {})
+
+        sp = build_system_prompt()
+        self.assertIn("今天天气真好", sp)
+        self.assertIn("Java", sp)
+
+    def test_behavior_typing_triggers_coding_and_ambient_variety(self):
+        _ensure_qapp()
+        sm = StateMachine(PetState.IDLE)
+        beh = BehaviorManager(sm, context_sensing=True, auto_wander=False)
+
+        with patch("pet.core.behavior._get_last_input_tick", side_effect=[1000, 1400, 1800]), \
+             patch("pet.core.behavior._get_cursor_pos", return_value=(500, 500)), \
+             patch("pet.core.behavior._get_foreground_title", return_value="desktop-pet - Visual Studio Code"):
+            beh._prev_input_tick = 1000
+            beh._prev_cursor_pos = (500, 500)
+            beh._on_sense_tick()
+            self.assertEqual(sm.state, PetState.IDLE)
+            beh._on_sense_tick()
+            beh._on_sense_tick()
+            self.assertEqual(sm.state, PetState.CODING)
+
+        picked = set()
+        now = 10000.0
+        for step in range(24):
+            st, _ = beh._pick_weighted_ambient(now + step * 35.0, app_kind="other")
+            self.assertNotEqual(st, beh._last_ambient_state)
+            beh._last_ambient_state = st
+            beh._last_played_at[st] = now + step * 35.0
+            picked.add(st)
+        self.assertGreaterEqual(len(picked), 7)
+
+
+if __name__ == "__main__":
+    unittest.main()

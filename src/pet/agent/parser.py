@@ -20,8 +20,8 @@ def _strip_markdown_fence(s: str) -> str:
     return s.strip()
 
 
-def _extract_first_json_object(s: str) -> Optional[str]:
-    """用"数括号"的办法（有限状态机 FSM），从前后一堆废话里精准抠出第一个完整的 {...}。
+def _extract_first_json_object_span(s: str) -> Optional[Tuple[int, int, str]]:
+    """用"数括号"的办法（有限状态机 FSM），从前后一堆废话里精准抠出第一个完整的 {...} 及其起止下标。
 
     碰到引号里面的假括号（比如 {"msg": "这里有个 } 符号"}）会自动跳过，不会算错。
     """
@@ -48,8 +48,7 @@ def _extract_first_json_object(s: str) -> Optional[str]:
                 elif ch == "}":
                     depth -= 1
                     if depth == 0:
-                        # 括号数刚好清零，说明第一整块 {...} 找齐了！
-                        return s[start_pos : i + 1]
+                        return start_pos, i + 1, s[start_pos : i + 1]
 
         # 这一个 { 没能顺利闭合，挪到下一个 { 重新试
         start_pos = s.find("{", start_pos + 1)
@@ -57,8 +56,13 @@ def _extract_first_json_object(s: str) -> Optional[str]:
     return None
 
 
+def _extract_first_json_object(s: str) -> Optional[str]:
+    span = _extract_first_json_object_span(s)
+    return span[2] if span else None
+
+
 def parse_tool_call(reply: str, registry_names: List[str] = None) -> Tuple[Optional[str], Dict[str, Any]]:
-    """尽全力从 AI 回复的文字里，抠出合法的 (技能名, 参数字典)。
+    """尽全力从 AI 回复的文字里，抠出合法的 (技能名, 参数字典)，同时拦截闲聊误触发。
 
     返回值：
     - (技能名, 参数字典)：成功抠出了想调用的技能
@@ -69,11 +73,13 @@ def parse_tool_call(reply: str, registry_names: List[str] = None) -> Tuple[Optio
     if not reply or not isinstance(reply, str):
         return None, {}
 
-    registry_names = registry_names or []
+    registry_names = list(registry_names or [])
     cleaned_str = _strip_markdown_fence(strip_think_tags(reply))
 
     # ---------------- 第 1 层：直接当标准 JSON 硬解（最理想情况） ----------------
     obj = None
+    from_embedded = False
+    outside_text = ""
     try:
         obj = json.loads(cleaned_str)
     except json.JSONDecodeError:
@@ -81,36 +87,43 @@ def parse_tool_call(reply: str, registry_names: List[str] = None) -> Tuple[Optio
 
     # ---------------- 第 2 层：前后有废话，先数括号抠出 {...} 再解 ----------------
     if obj is None:
-        extracted_frag = _extract_first_json_object(cleaned_str)
-        if extracted_frag:
+        span = _extract_first_json_object_span(cleaned_str)
+        if span:
+            start_idx, end_idx, extracted_frag = span
+            outside_text = (cleaned_str[:start_idx] + cleaned_str[end_idx:]).strip()
+            # 如果外面包了一大段多行科普/长文，说明大概率是在解释或举例而非真要调工具
+            if len(outside_text) > 60 or (outside_text.count("\n") >= 2):
+                return None, {}
+            from_embedded = True
             try:
                 obj = json.loads(extracted_frag)
             except json.JSONDecodeError:
                 # ---------------- 第 3 层：修一修小模型最爱犯的 3 种坏格式 ----------------
-                # 1. 把 Python 风格的单引号换成 JSON 要求的双引号
                 fixed_frag = extracted_frag.replace("'", '"')
-                # 2. 砍掉结尾多余的逗号（如 {"a": 1,} -> {"a": 1}）
                 fixed_frag = re.sub(r",\s*([}\]])", r"\1", fixed_frag)
-                # 3. 修掉末尾莫名其妙多出来的 ,{} 尾巴
                 fixed_frag = re.sub(r"\{\s*\}\s*$", "}", fixed_frag)
                 try:
                     obj = json.loads(fixed_frag)
                 except json.JSONDecodeError:
                     obj = None
 
-    # ---------------- 第 4 层：实在不是 JSON，用正则硬抢出 tool 后面的技能名 ----------------
+    # ---------------- 第 4 层：实在不是 JSON，仅在短指令格式 "tool: xxx" 时兜底提取 ----------------
     if obj is None or not isinstance(obj, dict):
-        match = re.search(r'"?tool"?\s*[:：]\s*"?([A-Za-z_][\w]*)"?', cleaned_str)
-        if match:
-            candidate_name = match.group(1)
-            # 只认花名册里真正登记过的技能，防止模型瞎编技能名
-            if not registry_names or candidate_name in registry_names:
-                return candidate_name, {}
+        if len(cleaned_str) <= 80:
+            match = re.match(r'^"?tool"?\s*[:：]\s*"?([A-Za-z_][\w]*)"?', cleaned_str)
+            if match:
+                candidate_name = match.group(1)
+                if not registry_names or candidate_name in registry_names:
+                    return candidate_name, {}
         return None, {}
 
-    # ---------------- 第 5 层：把五花八门的参数格式统一整理成标准字典 ----------------
-    name = obj.get("tool") or obj.get("name")
+    # ---------------- 第 5 层：严格校验技能键名、白名单与参数格式 ----------------
+    name = obj.get("tool")
+    if name is None and "name" in obj and any(k in obj for k in ("args", "arguments", "parameters")):
+        name = obj.get("name")
     if not isinstance(name, str) or not name:
+        return None, {}
+    if registry_names and name not in registry_names:
         return None, {}
 
     # 有的模型爱叫 args，有的爱叫 arguments 或 parameters，全兼容

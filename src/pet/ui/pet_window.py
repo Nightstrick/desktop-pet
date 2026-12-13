@@ -1,5 +1,6 @@
-"""透明桌宠主窗口 —— 负责贴帧画面、像素级点击穿透过滤、鼠标拖拽和右键菜单。"""
+"""透明桌宠主窗口 —— 真实时钟 24fps 防卡顿播放、像素直拷优化、缩放/透明度/镜像与极简菜单。"""
 from pathlib import Path
+import time
 
 from PySide6.QtCore import Qt, QPoint, QTimer
 from PySide6.QtGui import QColor, QPainter, QPixmap
@@ -15,14 +16,19 @@ from pet.core.event_bus import (
     EVENT_DRAG_START,
     EVENT_MOVED,
     EVENT_OPEN_CHAT,
+    EVENT_OPEN_SETTINGS,
+    EVENT_PLAY_ANIMATION,
     EVENT_REQUEST_QUIT,
+    EVENT_SKILL_RESULT,
     EVENT_TOGGLE_CHAT,
     EVENT_TOGGLE_VISIBLE,
 )
+from pet.core.state_machine import PetState, STATE_META
+from pet.ui.theme import build_menu_qss, get_theme
 
 
 class PetWindow(QWidget):
-    """永远置顶、没有边框、透明背景的桌宠主窗口。"""
+    """永远置顶、无边框、透明背景、真实时间轴驱动动画的桌宠主窗口。"""
 
     def __init__(self, fps: int = C.DEFAULT_FPS):
         super().__init__()
@@ -30,47 +36,113 @@ class PetWindow(QWidget):
         self._press_pos = QPoint()
         self._dragged = False
 
-        self.setWindowTitle("桌宠")
-        self.resize(360, 360)
-        self.setWindowFlags(
-            Qt.WindowType.FramelessWindowHint
-            | Qt.WindowType.WindowStaysOnTopHint
-            | Qt.WindowType.Tool
-        )
+        self._base_w = C.DEFAULT_BASE_SIZE
+        self._base_h = C.DEFAULT_BASE_SIZE
+        self._scale = 1.0
+        self._opacity = 1.0
+        self._flipped = False
+        self._always_on_top = True
+        self._lock_position = False
+        self._fps_cap = max(1, int(fps))
+        self._theme_name = "snow_blue"
+
+        self.setWindowTitle("真白")
+        self.resize(self._base_w, self._base_h)
+        self._apply_window_flags()
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
 
         self.frames: list[QPixmap] = []
         self._idx = 0
-        self._fps = fps
+        self._fps = max(1, int(fps))
         self._loop = True
         self._next_state: str | None = None
         self._finished_emitted = False
+        self._clip_start_ts = time.monotonic()
 
         self.timer = QTimer(self)
         self.timer.setTimerType(Qt.TimerType.PreciseTimer)
         self.timer.timeout.connect(self._next_frame)
-        self.timer.start(max(1, round(1000 / max(1, fps))))
+        self.timer.start(max(1, round(1000 / self._fps)))
+
+    def _apply_window_flags(self):
+        flags = Qt.WindowType.FramelessWindowHint | Qt.WindowType.Tool
+        if self._always_on_top:
+            flags |= Qt.WindowType.WindowStaysOnTopHint
+        was_visible = self.isVisible()
+        self.setWindowFlags(flags)
+        if was_visible:
+            self.show()
+            self.raise_()
+
+    def set_theme(self, theme_name: str):
+        self._theme_name = str(theme_name or "snow_blue")
+
+    def set_scale(self, scale: float):
+        clamped = max(0.5, min(1.5, float(scale)))
+        if abs(clamped - self._scale) < 0.005:
+            return
+        old_w, old_h = self.width(), self.height()
+        self._scale = clamped
+        new_w = max(80, int(round(self._base_w * self._scale)))
+        new_h = max(80, int(round(self._base_h * self._scale)))
+        cx = self.x() + (old_w - new_w) // 2
+        cy = self.y() + (old_h - new_h) // 2
+        self.resize(new_w, new_h)
+        if self.isVisible():
+            self.move(cx, cy)
+            bus.emit(EVENT_MOVED)
+        self.update()
+
+    def set_opacity(self, opacity: float):
+        self._opacity = max(0.3, min(1.0, float(opacity)))
+        self.setWindowOpacity(self._opacity)
+
+    def set_flipped(self, flipped: bool):
+        val = bool(flipped)
+        if val != self._flipped:
+            self._flipped = val
+            self.update()
+
+    def set_always_on_top(self, on_top: bool):
+        val = bool(on_top)
+        if val != self._always_on_top:
+            self._always_on_top = val
+            self._apply_window_flags()
+
+    def set_lock_position(self, locked: bool):
+        self._lock_position = bool(locked)
+
+    def set_fps_cap(self, fps_cap: int):
+        self._fps_cap = max(1, min(60, int(fps_cap)))
+        effective_fps = max(1, min(self._fps, self._fps_cap))
+        self.timer.setInterval(max(1, round(1000 / effective_fps)))
 
     def play_clip(self, clip: AnimationClip):
-        """换上一套新动画剪辑：更新帧列表、帧率和循环规则。"""
         self.frames = clip.frames
         self._idx = 0
         self._fps = max(1, clip.fps)
         self._loop = clip.loop
         self._next_state = clip.next_state
         self._finished_emitted = False
+        self._clip_start_ts = time.monotonic()
 
-        # 根据不同动画自身的 fps 动态调整定时器快慢
-        self.timer.setInterval(max(1, round(1000 / self._fps)))
+        effective_fps = max(1, min(self._fps, self._fps_cap))
+        self.timer.setInterval(max(1, round(1000 / effective_fps)))
 
+        # 保持逻辑基准窗口为 360x360，底层用 540x540 超清源帧绘制，高分屏下立绘锐利不发糊
         if self.frames:
-            self.resize(self.frames[0].size())
+            self._base_w = C.DEFAULT_BASE_SIZE
+            self._base_h = C.DEFAULT_BASE_SIZE
         else:
-            self.resize(200, 200)
+            self._base_w = 200
+            self._base_h = 200
+        target_w = max(80, int(round(self._base_w * self._scale)))
+        target_h = max(80, int(round(self._base_h * self._scale)))
+        if self.width() != target_w or self.height() != target_h:
+            self.resize(target_w, target_h)
         self.update()
 
     def load_animation(self, folder: str | Path):
-        """兼容老接口：如果还有地方传文件夹路径过来，也能正常播。"""
         frames: list[QPixmap] = []
         p_dir = Path(folder)
         if p_dir.exists():
@@ -82,40 +154,64 @@ class PetWindow(QWidget):
             self.play_clip(AnimationClip(name=p_dir.name, frames=frames, fps=self._fps))
 
     def _next_frame(self):
-        """切到下一帧；如果是单次动作，播完最后一张就通知外界切回待机。"""
-        if not self.frames:
+        """基于真实时钟计算当前应播第几帧：即使系统掉帧或降低刷新上限也保持 1.0x 原速。"""
+        n = len(self.frames)
+        if n == 0:
             return
+        elapsed = max(0.0, time.monotonic() - self._clip_start_ts)
+        raw_idx = int(elapsed * self._fps)
 
         if self._loop:
-            self._idx = (self._idx + 1) % len(self.frames)
+            target_idx = raw_idx % n
+            if target_idx != self._idx:
+                self._idx = target_idx
+                self.update()
         else:
-            if self._idx < len(self.frames) - 1:
-                self._idx += 1
-            elif not self._finished_emitted:
-                self._finished_emitted = True
-                bus.emit(EVENT_ANIM_FINISHED, next_state=self._next_state or C.ANIM_IDLE)
-        self.update()
+            if raw_idx >= n - 1:
+                if self._idx != n - 1:
+                    self._idx = n - 1
+                    self.update()
+                if not self._finished_emitted:
+                    self._finished_emitted = True
+                    bus.emit(EVENT_ANIM_FINISHED, next_state=self._next_state or C.ANIM_IDLE)
+            elif raw_idx != self._idx:
+                self._idx = raw_idx
+                self.update()
 
     def _is_on_character(self, local_pos: QPoint) -> bool:
-        """检查鼠标点中的位置是不是人物实心像素（透明空气点下去不算数）。"""
         if not self.frames:
-            # 没图片退回橙色圆占位图时，整块区域都算点中
             return True
         pm = self.frames[self._idx]
-        x, y = local_pos.x(), local_pos.y()
-        if x < 0 or y < 0 or x >= pm.width() or y >= pm.height():
+        w, h = max(1, self.width()), max(1, self.height())
+        lx, ly = local_pos.x(), local_pos.y()
+        if lx < 0 or ly < 0 or lx >= w or ly >= h:
             return False
-        # 把当前帧转成 QImage 查看这一像素的 Alpha 透明度（0 全透明 ~ 255 不透明）
-        alpha = pm.toImage().pixelColor(x, y).alpha()
+        fx = min(pm.width() - 1, max(0, int(lx * pm.width() / w)))
+        fy = min(pm.height() - 1, max(0, int(ly * pm.height() / h)))
+        if self._flipped:
+            fx = pm.width() - 1 - fx
+        alpha = pm.toImage().pixelColor(fx, fy).alpha()
         return alpha >= C.OPAQUE_ALPHA_THRESHOLD
 
     def paintEvent(self, event):
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
         if self.frames:
-            painter.drawPixmap(0, 0, self.frames[self._idx])
+            frame = self.frames[self._idx]
+            if not self._flipped and self.size() == frame.size():
+                # 默认 100% 正面大小下纯像素直拷，避免不必要的双线性采样损耗
+                painter.drawPixmap(0, 0, frame)
+                return
+            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+            if self._flipped:
+                painter.save()
+                painter.translate(self.width(), 0)
+                painter.scale(-1.0, 1.0)
+                painter.drawPixmap(self.rect(), frame)
+                painter.restore()
+            else:
+                painter.drawPixmap(self.rect(), frame)
         else:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QColor(255, 140, 0))
             painter.drawEllipse(self.rect().adjusted(16, 16, -16, -16))
@@ -124,24 +220,27 @@ class PetWindow(QWidget):
             painter.drawEllipse(112, 78, 24, 24)
 
     def mousePressEvent(self, event):
-        if event.button() == Qt.LeftButton and self._is_on_character(event.position().toPoint()):
+        if event.button() == Qt.MouseButton.LeftButton and self._is_on_character(event.position().toPoint()):
             self._drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
             self._press_pos = event.globalPosition().toPoint()
             self._dragged = False
             event.accept()
 
     def mouseMoveEvent(self, event):
-        if self._drag_offset is not None and (event.buttons() & Qt.LeftButton):
+        if self._drag_offset is not None and (event.buttons() & Qt.MouseButton.LeftButton):
+            if self._lock_position:
+                event.accept()
+                return
             now = event.globalPosition().toPoint()
             if not self._dragged and (now - self._press_pos).manhattanLength() >= QApplication.startDragDistance():
                 self._dragged = True
                 bus.emit(EVENT_DRAG_START)
             self.move(now - self._drag_offset)
-            bus.emit(EVENT_MOVED)  # 保留拖动跟随：让气泡、确认框和输入胶囊一起跟着挪
+            bus.emit(EVENT_MOVED)
             event.accept()
 
     def mouseReleaseEvent(self, event):
-        if event.button() == Qt.LeftButton and self._drag_offset is not None:
+        if event.button() == Qt.MouseButton.LeftButton and self._drag_offset is not None:
             was_dragged = self._dragged
             self._drag_offset = None
             if was_dragged:
@@ -150,24 +249,65 @@ class PetWindow(QWidget):
                 bus.emit(EVENT_CLICKED)
             event.accept()
 
+    def mouseDoubleClickEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton and self._is_on_character(event.position().toPoint()):
+            bus.emit(EVENT_TOGGLE_CHAT)
+            event.accept()
+
     def contextMenuEvent(self, event):
-        """右键点小人弹出菜单（直接也能发起聊天，不用绕去托盘）。"""
+        theme = get_theme(self._theme_name)
         menu = QMenu(self)
-        act_chat = menu.addAction("💬 和桌宠说话")
+        menu.setStyleSheet(build_menu_qss(theme))
+
+        act_chat = menu.addAction("对话")
         act_chat.triggered.connect(lambda: bus.emit(EVENT_OPEN_CHAT))
+
+        anim_menu = menu.addMenu("动作演示")
+        act_rand = anim_menu.addAction("随机演一个")
+        act_rand.triggered.connect(lambda: bus.emit(EVENT_PLAY_ANIMATION, state="random"))
+        anim_menu.addSeparator()
+        featured = [
+            PetState.WAVE, PetState.HAPPY, PetState.SHY, PetState.EXCITED,
+            PetState.SMUG, PetState.PEEKABOO, PetState.EAT, PetState.DRINK_TEA,
+            PetState.READ_BOOK, PetState.CODING, PetState.MUSIC, PetState.STRETCH,
+            PetState.SLEEPY, PetState.ANGRY,
+        ]
+        for st in featured:
+            meta = STATE_META[st]
+            act = anim_menu.addAction(meta["label"])
+            act.triggered.connect(lambda _=False, s=st.value: bus.emit(EVENT_PLAY_ANIMATION, state=s))
+
+        tool_menu = menu.addMenu("快捷工具")
+        quick_items = [
+            ("电脑状态", "system_status", {}),
+            ("屏幕截图", "take_screenshot", {}),
+            ("查看待办", "list_notes", {"include_done": False}),
+            ("5 分钟计时", "set_timer", {"seconds": 300, "label": "小憩番茄"}),
+            ("显示桌面", "show_desktop", {}),
+        ]
+        for label, sk_name, sk_args in quick_items:
+            qa = tool_menu.addAction(label)
+            qa.triggered.connect(
+                lambda _=False, n=sk_name, a=sk_args: bus.emit(
+                    EVENT_SKILL_RESULT, run_skill=n, run_args=a
+                )
+            )
+
+        menu.addSeparator()
+        act_lock = menu.addAction("锁定位置")
+        act_lock.setCheckable(True)
+        act_lock.setChecked(self._lock_position)
+        act_lock.triggered.connect(lambda checked: bus.emit(EVENT_SKILL_RESULT, set_lock=checked))
+
+        act_settings = menu.addAction("偏好设置")
+        act_settings.triggered.connect(lambda: bus.emit(EVENT_OPEN_SETTINGS))
 
         act_toggle = menu.addAction("显示 / 隐藏")
         act_toggle.triggered.connect(lambda: bus.emit(EVENT_TOGGLE_VISIBLE))
 
         menu.addSeparator()
-        act_quit = menu.addAction("退出")
+        act_quit = menu.addAction("退出真白")
         act_quit.triggered.connect(lambda: bus.emit(EVENT_REQUEST_QUIT))
 
         menu.exec(event.globalPos())
         event.accept()
-
-    def mouseDoubleClickEvent(self, event):
-        """双击小人 = 打开/关闭对话输入框。"""
-        if event.button() == Qt.LeftButton and self._is_on_character(event.position().toPoint()):
-            bus.emit(EVENT_TOGGLE_CHAT)
-            event.accept()

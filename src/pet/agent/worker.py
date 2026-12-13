@@ -1,27 +1,35 @@
-"""后台干重活的工人线程 —— 专门负责去等大模型回答，绝不堵住桌宠画画的主线程。"""
+"""后台干重活的工人线程 —— 支持普通对话、工具总结及高危确认后的异步执行。"""
 from PySide6.QtCore import QThread, Signal
 
+from pet.agent.agent import AgentResponse
 from pet.core.logging import log_swallowed
 
 
 class AgentWorker(QThread):
-    """把 agent.handle(text) 放到后台线程里跑，跑完再通过 Qt 信号把结果送回主线程。"""
+    """把 agent.handle_rich(text) 或 confirm_pending(approved) 放到后台线程运行。"""
 
-    # 声明两个"对讲机频道"（Signal）：跑通了用 reply_ready 喊话，出错了用 failed 喊话
     reply_ready = Signal(str)
+    response_ready = Signal(object)
     failed = Signal(str)
 
-    def __init__(self, agent, user_text: str, parent=None):
+    def __init__(self, agent, user_text: str = "", confirm_approved: bool | None = None, parent=None):
         super().__init__(parent)
         self.agent = agent
         self.user_text = user_text
+        self.confirm_approved = confirm_approved
 
     def run(self):
-        """子线程启动后会自动执行这里的代码（注意：这里面绝不能直接操作任何界面窗口！）。"""
         try:
-            reply = self.agent.handle(self.user_text)
-            # 用 emit 发信号：Qt 会自动把这句话安全地投递回主线程处理
-            self.reply_ready.emit(reply or "")
+            if self.confirm_approved is not None:
+                resp = self.agent.confirm_pending(self.confirm_approved)
+            else:
+                resp = self.agent.handle_rich(self.user_text)
+            if not isinstance(resp, AgentResponse):
+                resp = AgentResponse(text=str(resp or ""), emotion="speaking")
+            self.response_ready.emit(resp)
+            self.reply_ready.emit(resp.text or "")
         except Exception as exc:
             log_swallowed("agent.worker.run", exc)
-            self.failed.emit("刚刚走神了一下，麻烦主人再说一次~")
+            msg = "刚刚走神了一下，麻烦主人再说一次~"
+            self.response_ready.emit(AgentResponse(text=msg, emotion="sad"))
+            self.reply_ready.emit(msg)

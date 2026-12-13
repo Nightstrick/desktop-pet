@@ -1,91 +1,186 @@
-"""桌面悬浮气泡 —— 在桌宠旁边显示一句话，也能弹带"确认/取消"按钮的框。"""
-from PySide6.QtCore import QRect, Qt, QTimer
-from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPainterPath
-from PySide6.QtWidgets import QPushButton, QWidget
+"""桌面悬浮气泡 —— 克制磨砂卡片质感、可点击路径跳转、线性悬停按钮与高危确认弹窗。"""
+import math
 
-from pet.core.logging import log, log_swallowed
+from PySide6.QtCore import QEasingCurve, QPropertyAnimation, QRect, Qt, QTimer
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPainterPath, QPen, QTextDocument
+from PySide6.QtWidgets import QApplication, QLabel, QPushButton, QWidget
 
-DEFAULT_MS = 3500  # 气泡默认显示多久自动消失（3500 毫秒 = 3.5 秒）
+from pet.core.logging import log_swallowed
+from pet.ui.icons import make_icon
+from pet.ui.path_links import open_path_in_explorer, render_rich_html, strip_path_links
+from pet.ui.theme import get_theme
+
+DEFAULT_MS = 4000
 
 
-def _create_bubble_path(w: int, h: int, radius: int = 10) -> QPainterPath:
-    """画出圆角矩形的轮廓；四周往里缩 2 像素，免得圆角边缘被窗口边界切毛糙。"""
+def _create_bubble_path(w: int, h: int, radius: int = 11) -> QPainterPath:
     path = QPainterPath()
     path.addRoundedRect(2, 2, w - 4, h - 4, radius, radius)
     return path
 
 
 class Bubble(QWidget):
-    """纯文字小气泡，说完话过几秒自己消失。"""
+    """极简磨砂文字气泡卡片：支持富文本路径跳转、悬停暂停倒计时与纯文本复制。"""
 
     def __init__(self, parent=None):
         super().__init__(parent)
-
-        # 1. 窗口三大设定：去掉标题栏和边框 + 永远置顶 + 不在任务栏多出一个图标
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
             | Qt.WindowType.WindowStaysOnTopHint
             | Qt.WindowType.Tool
         )
-        # 2. 透明与防打扰设置：圆角外面全透明 + 弹出时绝对不抢走你打字的光标
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
 
         self._text = ""
-        self._font = QFont("Microsoft YaHei", 10)
+        self._plain_text = ""
+        self._font = QFont("Microsoft YaHei")
+        self._font.setPointSizeF(10.5)
+        self._theme = get_theme("snow_blue")
+        self._last_ms = DEFAULT_MS
         self.setFont(self._font)
 
-        # 3. 定时隐藏闹钟（SingleShot=True 表示只响一次就停）
+        self._label = QLabel(self)
+        self._label.setFont(self._font)
+        self._label.setTextFormat(Qt.TextFormat.RichText)
+        self._label.setWordWrap(True)
+        self._label.setOpenExternalLinks(False)
+        self._label.setTextInteractionFlags(Qt.TextInteractionFlag.LinksAccessibleByMouse)
+        self._label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        self._label.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self._label.setStyleSheet("background: transparent; border: none;")
+        self._label.linkActivated.connect(self._on_link_activated)
+
         self._hide_timer = QTimer(self)
         self._hide_timer.setSingleShot(True)
         self._hide_timer.timeout.connect(self.hide)
 
+        self._fade_anim = QPropertyAnimation(self, b"windowOpacity", self)
+        self._fade_anim.setDuration(140)
+        self._fade_anim.setEasingCurve(QEasingCurve.Type.OutQuad)
+
+        self.btn_copy = QPushButton("", self)
+        self.btn_close = QPushButton("", self)
+        self.btn_copy.setToolTip("复制内容")
+        self.btn_close.setToolTip("关闭")
+        for btn in (self.btn_copy, self.btn_close):
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setFixedSize(20, 20)
+            btn.hide()
+        self.btn_copy.clicked.connect(self._copy_text)
+        self.btn_close.clicked.connect(self.hide)
+        self._apply_theme_styles()
+
+    def set_theme(self, theme_name: str):
+        self._theme = get_theme(theme_name)
+        self._apply_theme_styles()
+        if self._text:
+            self._render_label_html()
+        self.update()
+
+    def _apply_theme_styles(self):
+        t = self._theme
+        self.btn_copy.setIcon(make_icon("copy", t["text_muted"], 12))
+        self.btn_close.setIcon(make_icon("close", t["text_muted"], 12))
+        btn_qss = (
+            f"QPushButton {{ background: {t['card_alt']}; border: 1px solid {t['border']}; border-radius: 6px; }}"
+            f"QPushButton:hover {{ border-color: {t['accent']}; background: {t['accent_soft']}; }}"
+        )
+        self.btn_copy.setStyleSheet(btn_qss)
+        self.btn_close.setStyleSheet(btn_qss)
+
+    def _on_link_activated(self, link: str):
+        open_path_in_explorer(link)
+
+    def _render_label_html(self) -> str:
+        t = self._theme
+        html_str = render_rich_html(self._text, t["accent"], t["text"])
+        self._label.setText(html_str)
+        return html_str
+
+    def _copy_text(self):
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText(self._plain_text or self._text)
+        self.btn_copy.setIcon(make_icon("check", self._theme["success"], 12))
+        QTimer.singleShot(1100, lambda: self.btn_copy.setIcon(make_icon("copy", self._theme["text_muted"], 12)))
+
     def show_text(self, text: str, ms: int = DEFAULT_MS):
-        """显示一句话，并根据文字自动换行后的真实宽高把气泡撑到合适大小。"""
         text = str(text or "").strip()
         if not text:
             return
-
         self._text = text
+        self._plain_text = strip_path_links(text)
+        html_str = self._render_label_html()
 
-        # 用实际显示的字体测量自动换行（最多 320px 宽）后的真实矩形大小
-        fm = QFontMetrics(self._font)
-        flags = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop | Qt.TextFlag.TextWordWrap
-        text_rect = fm.boundingRect(QRect(0, 0, 320, 10000), flags, self._text)
+        has_links = "petpath://" in html_str
+        base_ms = max(1200, int(ms))
+        self._last_ms = max(base_ms, 9500) if has_links else base_ms
+        self.btn_copy.setIcon(make_icon("copy", self._theme["text_muted"], 12))
 
-        calculated_w = text_rect.width() + 34
-        calculated_h = text_rect.height() + 24
+        doc = QTextDocument()
+        doc.setDefaultFont(self._font)
+        doc.setDocumentMargin(0)
+        doc.setHtml(html_str)
+        max_text_w = 340
+        doc.setTextWidth(max_text_w)
+        text_w = min(max_text_w, max(64, int(math.ceil(doc.idealWidth()))))
+        doc.setTextWidth(text_w)
+        text_h = max(22, int(math.ceil(doc.size().height())))
 
-        self.resize(max(90, calculated_w), max(38, calculated_h))
+        calculated_w = max(150, text_w + 88)
+        calculated_h = max(46, text_h + 26)
+        self.resize(calculated_w, calculated_h)
 
-        # 重置自动隐藏倒计时，显示窗口并提到最前面重画
-        self._hide_timer.start(ms)
-        self.show()
-        self.raise_()
-        self.update()
+        self._label.setGeometry(16, 11, calculated_w - 76, calculated_h - 22)
+        self.btn_close.move(calculated_w - 28, 7)
+        self.btn_copy.move(calculated_w - 52, 7)
+        self.btn_copy.raise_()
+        self.btn_close.raise_()
+
+        self._hide_timer.start(self._last_ms)
+        if self.isVisible():
+            self._fade_anim.stop()
+            self.setWindowOpacity(1.0)
+            self.raise_()
+            self.update()
+        else:
+            self.setWindowOpacity(0.25)
+            self.show()
+            self.raise_()
+            self._fade_anim.stop()
+            self._fade_anim.setStartValue(0.25)
+            self._fade_anim.setEndValue(1.0)
+            self._fade_anim.start()
+            self.update()
+
+    def enterEvent(self, event):
+        if self._hide_timer.isActive():
+            self._hide_timer.stop()
+        self.btn_copy.show()
+        self.btn_close.show()
+        self.btn_copy.raise_()
+        self.btn_close.raise_()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self.btn_copy.hide()
+        self.btn_close.hide()
+        self._hide_timer.start(2200)
+        super().leaveEvent(event)
 
     def paintEvent(self, event):
-        """Qt 重绘窗口时调用：画出半透明白色圆角底板和文字。"""
         p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing)  # 开启抗锯齿，让圆角更丝滑
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
 
-        # 1. 画半透明白底板（透明度 238/255，透出一点点桌面背景更好看）
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor(255, 255, 255, 238))
+        t = self._theme
+        p.setPen(QPen(QColor(*t["bubble_border_rgba"]), 1.1))
+        p.setBrush(QColor(*t["bubble_rgba"]))
         p.drawPath(_create_bubble_path(self.width(), self.height()))
-
-        # 2. 画深灰色文字（开启 TextWordWrap，字多时自动换行不会裁断）
-        p.setPen(QColor(60, 60, 60))
-        p.setFont(self._font)
-        p.drawText(
-            self.rect().adjusted(14, 10, -14, -10),
-            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter | Qt.TextFlag.TextWordWrap,
-            self._text,
-        )
 
 
 class ConfirmBubble(QWidget):
-    """带"确认 / 取消"两个按钮的询问气泡 —— 专门拦住锁屏这类危险操作。"""
+    """高危操作二次确认气泡 —— 克制琥珀细框与清晰确认按钮。"""
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -96,46 +191,64 @@ class ConfirmBubble(QWidget):
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
 
+        self._title = "敏感操作确认"
         self._text = ""
         self._font = QFont("Microsoft YaHei", 10)
+        self._title_font = QFont("Microsoft YaHei", 10.5, QFont.Weight.Bold)
+        self._theme = get_theme("snow_blue")
         self.setFont(self._font)
-        self._callback = None  # 记住"用户点完按钮后要通知谁"
+        self._callback = None
 
-        # 创建确认和取消两个按钮，放进当前气泡窗口里
-        self.btn_ok = QPushButton("确认", self)
+        self.btn_ok = QPushButton("确认执行", self)
         self.btn_cancel = QPushButton("取消", self)
         for b in (self.btn_ok, self.btn_cancel):
-            b.setCursor(Qt.CursorShape.PointingHandCursor)  # 鼠标移上去变成小手
-            b.setFixedHeight(26)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.setFixedHeight(28)
 
         self.btn_ok.clicked.connect(lambda: self._handle_click(True))
         self.btn_cancel.clicked.connect(lambda: self._handle_click(False))
+        self._apply_theme_styles()
 
-    def ask(self, text: str, on_answer: callable):
-        """弹出来问一句，等用户点按钮后，把结果(True/False)传给 on_answer 函数。"""
+    def set_theme(self, theme_name: str):
+        self._theme = get_theme(theme_name)
+        self._apply_theme_styles()
+        self.update()
+
+    def _apply_theme_styles(self):
+        t = self._theme
+        self.btn_ok.setStyleSheet(
+            f"QPushButton {{ background: {t['warn_border']}; color: #FFFFFF; border: none;"
+            f" border-radius: 7px; font-family: 'Microsoft YaHei'; font-size: 9pt; font-weight: bold; }}"
+            f"QPushButton:hover {{ background: #B45309; }}"
+        )
+        self.btn_cancel.setStyleSheet(
+            f"QPushButton {{ background: {t['card']}; color: {t['text']}; border: 1px solid {t['border']};"
+            f" border-radius: 7px; font-family: 'Microsoft YaHei'; font-size: 9pt; }}"
+            f"QPushButton:hover {{ border-color: {t['accent']}; }}"
+        )
+
+    def ask(self, text: str, on_answer: callable, title: str = "敏感操作确认"):
+        self._title = (title or "敏感操作确认").replace("⚠️", "").strip()
         self._text = str(text or "").strip()
         self._callback = on_answer
 
         fm = QFontMetrics(self._font)
         flags = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop | Qt.TextFlag.TextWordWrap
-        text_rect = fm.boundingRect(QRect(0, 0, 300, 10000), flags, self._text)
+        text_rect = fm.boundingRect(QRect(0, 0, 310, 10000), flags, self._text)
 
-        w = max(230, text_rect.width() + 34)
-        h = max(96, text_rect.height() + 66)
+        w = max(270, text_rect.width() + 38)
+        h = max(124, text_rect.height() + 90)
         self.resize(w, h)
 
-        # 按动态算出的高度，把两个按钮贴到底部右下角
-        y = h - 38
-        self.btn_ok.setGeometry(w - 150, y, 62, 26)
-        self.btn_cancel.setGeometry(w - 78, y, 62, 26)
+        y = h - 40
+        self.btn_ok.setGeometry(w - 164, y, 78, 28)
+        self.btn_cancel.setGeometry(w - 78, y, 62, 28)
 
         self.show()
         self.raise_()
         self.update()
 
     def _handle_click(self, user_confirmed: bool):
-        """用户点了按钮：先藏起气泡，再把选择结果告诉回调函数。"""
-        # 先把回调函数取出来，并把 self._callback 清空，防止手快连点两下触发两次
         cb, self._callback = self._callback, None
         self.hide()
         if callable(cb):
@@ -145,20 +258,22 @@ class ConfirmBubble(QWidget):
                 log_swallowed("confirm_bubble.callback_dispatch", exc)
 
     def paintEvent(self, event):
-        """画淡黄色的提醒底板，和普通白色气泡区分开。"""
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
 
-        # 淡黄色底板，一眼看出"这是在问你要不要确认"
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor(255, 250, 235, 245))
+        t = self._theme
+        p.setPen(QPen(QColor(t["warn_border"]), 1.2))
+        p.setBrush(QColor(*t["confirm_rgba"]))
         p.drawPath(_create_bubble_path(self.width(), self.height()))
 
-        p.setPen(QColor(60, 60, 60))
+        p.setPen(QColor(t["warn_text"]))
+        p.setFont(self._title_font)
+        p.drawText(16, 12, self.width() - 32, 22, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, self._title)
+
+        p.setPen(QColor(t["text"]))
         p.setFont(self._font)
-        # 文字画在上半区（自动换行），底下 -44 像素的位置留给那两个按钮
         p.drawText(
-            self.rect().adjusted(14, 12, -14, -44),
+            self.rect().adjusted(16, 38, -16, -48),
             Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop | Qt.TextFlag.TextWordWrap,
             self._text,
         )

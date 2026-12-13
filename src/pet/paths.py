@@ -4,7 +4,7 @@ from pathlib import Path
 
 
 def app_root() -> Path:
-    """放可写文件的地方（如 pet_config.json、日志）：打包后就在 .exe 旁边。"""
+    """放可写文件的地方（如 pet_config.json、便签、日志）：打包后就在 .exe 旁边。"""
     if getattr(sys, "frozen", False):
         return Path(sys.executable).parent
     return Path(__file__).resolve().parents[2]
@@ -22,6 +22,9 @@ RES_ROOT = resource_root()
 
 ASSETS = RES_ROOT / "assets"
 SPRITES = ASSETS / "sprites"
+THUMBS = ASSETS / "thumbs"
 AUDIO = ASSETS / "audio"
 MANIFEST = ASSETS / "animations.json"
 CONFIG = ROOT / "pet_config.json"
+NOTES_FILE = ROOT / "pet_notes.json"
+HISTORY_FILE = ROOT / "pet_history.json"

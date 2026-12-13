@@ -14,6 +14,8 @@ __pycache__/
 # ⭐ 素材不进仓库（体积大）
 # ⚠️ .gitignore 不支持行尾注释，注释必须单独成行
 assets/sprites/*.png
+assets/sprites/*/*.png
+assets/thumbs/*.png
 assets/sounds/
 
 # 素材流水线的中间产物（体积大，不进仓库）
@@ -30,10 +32,14 @@ assets/frames/
 logs/
 *.bak
 
+# 个人文档与交付产物
+docs/
+
 # 打包产物
 build/
 dist/
 
-# 本地生成的配置（可能含个人坐标或 API Key，绝不进仓库）
+# 本地生成的配置与个人待办（可能含个人坐标或 API Key，绝不进仓库）
 pet_config.json
+pet_notes.json
 *.spec

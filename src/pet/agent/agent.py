@@ -1,79 +1,131 @@
-"""Agent 大脑总管 —— 听懂人话、决定要不要调技能、拦截危险操作、没网/没模型时自动降级。"""
+"""Agent 大脑总管 —— 多人设切换、多步工具调用与结果总结、安全确认、情绪联动与离线兜底。"""
+from dataclasses import dataclass
+import datetime
 import re
-from typing import Optional, Tuple, Dict, Any
+from typing import Any, Dict, Optional, Tuple
 
 from pet.agent.memory import Memory
 from pet.agent.parser import parse_tool_call, strip_think_tags
-from pet.core.logging import log, log_swallowed
+from pet.core.event_bus import bus, EVENT_CHAT_HISTORY_UPDATED
+from pet.core.logging import log
 from pet.skills.base import REGISTRY, execute, skill_list_text
 
-PERSONA = "你是一只住在用户电脑桌面上的可爱桌宠。性格活泼、亲切、说话简短，偶尔适度卖萌。"
 
-# 用来判断用户在危险操作确认时，说的到底算"同意"还是"取消"
-CONFIRM_WORDS = ("确认", "确定", "好的", "行", "可以", "做吧", "弄吧", "锁吧", "对", "嗯")
+PERSONA_PRESETS = {
+    "cute": {
+        "label": "可爱桌宠（默认）",
+        "prompt": "你是住在用户电脑桌面上的可爱二次元桌宠「{name}」。性格温柔活泼、元气贴心、说话简短自然，偶尔适度卖萌。",
+    },
+    "geek": {
+        "label": "高效极客助手",
+        "prompt": "你是驻留桌面的效率智能体「{name}」。回答直接干练、条理分明、不讲客套废话，优先用最少步骤把任务办好。",
+    },
+    "tsundere": {
+        "label": "傲娇搭子",
+        "prompt": "你是性格有点傲娇的小助手「{name}」。嘴上喜欢轻轻吐槽一句“真拿你没办法”，但干活非常靠谱认真，回答依然保持简短。",
+    },
+    "study": {
+        "label": "温柔学习伴侣",
+        "prompt": "你是陪伴学习与写代码的温柔伙伴「{name}」。善于鼓励用户、解释概念清晰柔和、还会记得提醒休息。",
+    },
+}
+
+PERSONA = PERSONA_PRESETS["cute"]["prompt"].format(name="真白")
+
+CONFIRM_WORDS = ("确认", "确定", "好的", "行", "可以", "做吧", "弄吧", "锁吧", "执行", "对", "嗯")
 CANCEL_WORDS = ("不要", "不用", "取消", "算了", "别", "停止", "按错了")
 
 
-def build_system_prompt() -> str:
-    """拼出写给 AI 的"岗位说明书"（告诉它人设、技能清单、什么时候调技能、以及示范例子）。"""
-    return f"""{PERSONA}
+@dataclass
+class AgentResponse:
+    """结构化大脑回复：包含文本、推荐触发表情动画，以及可选高危弹窗信息。"""
+
+    text: str
+    emotion: str = "speaking"
+    pending_confirm: Optional[dict] = None
+
+
+def resolve_persona_text(config=None) -> str:
+    if config is None or not hasattr(config, "get"):
+        return PERSONA
+    pet_name = str(config.get("pet_name", "真白") or "真白").strip()
+    preset = str(config.get("persona_preset", "cute") or "cute").strip()
+    if preset == "custom":
+        custom = str(config.get("custom_persona", "") or "").strip()
+        if custom:
+            return custom.replace("{name}", pet_name)
+    tpl = PERSONA_PRESETS.get(preset, PERSONA_PRESETS["cute"])["prompt"]
+    return tpl.format(name=pet_name)
+
+
+def build_system_prompt(config=None) -> str:
+    """拼出写给 AI 的完整岗位说明书（人设 + 已启用技能清单 + 平衡正反例 Few-Shot 范例）。"""
+    persona_line = resolve_persona_text(config)
+    return f"""{persona_line}
 
 你可以使用以下电脑技能：
-{skill_list_text()}
+{skill_list_text(config)}
 
 【什么时候调用技能】
-只有当用户明确要求你“去执行某项电脑操作”时，才调用技能。
+只有当用户明确要求你“查询某项即时电脑数据或执行一个具体操作”时，才输出技能调用 JSON。
 
-【什么时候绝对不要调用技能】
-日常闲聊、问候、情感评价、询问感受、打招呼、感谢 —— 一律直接用自然语言温柔回复，严禁输出任何 JSON！
+【什么时候绝对不要调用技能（非常重要！）】
+日常问候、吐槽倾诉、感想评价、百科/编程知识问答、讲笑话、单纯闲聊 —— 就算句子里出现了“天气、时间、代码、Java、Python、文件、音乐、浏览器”等词，只要不是明确让你动手查或操作，就一律直接用自然语言回复，严禁输出 JSON！
 
 【输出格式准则】
-- 需要调用技能时：只输出一行严格的 JSON 字符串：{{"tool": "技能名", "args": {{"参数名": 参数值}}}}
-- 不需要调用技能时：直接输出纯文本聊天回复，不要包含任何花括号或 JSON 标记！
+- 需要调用技能时：只输出一行严格 JSON：{{"tool": "技能名", "args": {{"参数名": 参数值}}}}
+- 不需要调用技能时：直接输出自然语言纯文本，禁止出现花括号、代码块或 JSON！
 
-【Few-Shot 范例示范】
+【正反例示范（务必严格区分聊天与工具）】
+用户：你好呀
+回复：主人好呀！今天有什么想让我帮忙或一起聊的吗？
+
+用户：今天天气真好，晒得暖洋洋的
+回复：是呀~ 心情是不是也跟着变亮堂起来啦！记得适时伸个懒腰哦。
+
+用户：写了一下午 Java 代码好累啊
+回复：主人辛苦啦！写久了记得站起来喝口水、看看远处放松一下眼睛~
+
+用户：你觉得 Python 和 Java 哪个更好学？
+回复：Python 语法更简洁直观，入门体验很友好；Java 结构严谨、工程生态庞大。看主人想先做小工具还是大型后端啦！
+
+用户：时间过得真快，一转眼就晚上了
+回复：可不是嘛，忙碌起来时间总是悄悄溜走~ 晚上别熬太晚呀。
+
+用户：帮我讲个简短的冷笑话
+回复：从前有一只程序员小猫，每次想睡觉都会先给自己 `git commit` 一下才安心闭眼~
+
 用户：现在几点了
 回复：{{"tool": "get_time", "args": {{}}}}
 
-用户：帮我定一个5分钟的倒计时
-回复：{{"tool": "set_timer", "args": {{"seconds": 300}}}}
+用户：定一个5分钟的泡面倒计时
+回复：{{"tool": "set_timer", "args": {{"seconds": 300, "label": "泡面"}}}}
 
-用户：帮我把记事本打开一下
-回复：{{"tool": "open_app", "args": {{"name": "记事本"}}}}
+用户：帮我打开微信
+回复：{{"tool": "open_app", "args": {{"name": "微信"}}}}
+
+用户：帮我搜一下桌面上的 java作业
+回复：{{"tool": "search_files", "args": {{"keyword": "java作业", "scope": "desktop"}}}}
+
+用户：记一下明天上午交作业
+回复：{{"tool": "add_note", "args": {{"content": "明天上午交作业", "kind": "todo"}}}}
 
 用户：把屏幕锁了
 回复：{{"tool": "lock_screen", "args": {{}}}}
 
-用户：帮我看看电脑现在内存和电量还剩多少
-回复：{{"tool": "system_status", "args": {{}}}}
-
-用户：把电脑静音一下
-回复：{{"tool": "media_control", "args": {{"action": "mute"}}}}
-
-用户：帮我找一下桌面上的报告文件
-回复：{{"tool": "search_files", "args": {{"keyword": "报告"}}}}
-
-用户：你觉得我今天心情怎么样呀
-回复：听起来你有点想找人说说话呢，不管发生什么，我都会一直陪着你的~
-
-用户：今天天气真不错
-回复：是呀！窗外阳光正好，主人工作累了也要记得起身看会儿风景哦。
-
-用户：你好呀
-回复：主人好！今天有什么想和我聊聊的吗？
-
-用户：谢谢你
-回复：不客气呀，能帮到主人就是我最开心的事情啦！
-
 现在开始："""
 
-# ---------------- L0 备胎方案：如果 Ollama 没开，直接靠下面这些关键词死规则顶上 ----------------
+
+# ---------------- L0 离线规则兜底解析辅助 ----------------
 CN_DIGITS = {"零": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
-KNOWN_APPS = ("计算器", "画图", "浏览器", "资源管理器", "文件夹", "终端", "cmd", "记事本")
+KNOWN_APPS = (
+    "计算器", "画图", "浏览器", "游览器", "资源管理器", "文件夹", "终端", "cmd",
+    "powershell", "记事本", "任务管理器", "设置", "控制面板", "截图工具",
+    "微信", "qq", "vscode", "edge", "chrome", "网易云", "wps",
+)
 
 
 def _cn_num_to_int(token: str) -> Optional[int]:
-    """把 '10'、'十'、'十五'、'二十' 这种常见数字文本转成整数。"""
     s = token.strip()
     if not s:
         return None
@@ -92,7 +144,6 @@ def _cn_num_to_int(token: str) -> Optional[int]:
 
 
 def _parse_duration_seconds(text: str) -> Optional[int]:
-    """从话里抠出倒计时总秒数：支持 '10秒'、'3分钟'、'1分30秒'、'十秒'、'半分钟'。"""
     total = 0
     matched = False
     if "半小时" in text:
@@ -118,7 +169,6 @@ def _parse_duration_seconds(text: str) -> Optional[int]:
 
 
 def _extract_app_name(text: str) -> str:
-    """从 '帮我打开计算器' 这类话里挑出软件名。"""
     lower = text.lower()
     for app_name in KNOWN_APPS:
         if app_name in lower:
@@ -130,164 +180,360 @@ def _extract_app_name(text: str) -> str:
 
 
 def _extract_search_keyword(text: str) -> str:
-    """从 '帮我找桌面上的报告文件' / '找文件 简历' 中提取文件名关键词。"""
-    m = re.search(r"(?:找文件|搜文件|搜索文件|找一下|搜一下|查找)\s*(.+)$", text)
+    m = re.search(r"(?:找文件夹|搜文件夹|搜索文件夹|找文件|搜文件|搜索文件|找一下|搜一下|查找|帮我找)\s*(.+)$", text)
     kw = m.group(1).strip() if m else text.strip()
-    for noise in ("桌面上的", "桌面上", "桌面里的", "桌面里", "文档里的", "文档里", "里的", "上的", "文件", "的", "吧", "啊", "呢"):
+    for noise in ("桌面上的", "桌面上", "桌面里的", "桌面里", "文档里的", "文档里", "下载里的", "里的", "上的", "文件夹", "文件", "目录", "的", "吧", "啊", "呢"):
         kw = kw.replace(noise, "")
     return kw.strip(" ，。！？~")
 
 
-FALLBACK_RULES = [
-    (r"几点|时间|日期|星期", "get_time", {}),
-    (r"倒计时|计时|定时", "set_timer", {"seconds": 60}),
-    (r"锁屏|锁定屏幕|锁一下", "lock_screen", {}),
-    (r"记事本|计算器|打开", "open_app", {"name": "记事本"}),
-]
+def _infer_emotion_from_text(reply: str, default: str = "speaking") -> str:
+    t = reply or ""
+    if any(w in t for w in ("抱歉", "失败", "没有找到", "难过", "出错", "为空")):
+        return "sad"
+    if any(w in t for w in ("哈哈", "开心", "太棒", "搞定", "好嘞", "元气")):
+        return "happy"
+    if any(w in t for w in ("害羞", "脸红", "呜")):
+        return "shy"
+    if any(w in t for w in ("算出来", "厉害", "哼哼")):
+        return "smug"
+    if any(w in t for w in ("叮", "哇", "咔嚓", "唰")):
+        return "excited"
+    return default
 
 
 class Agent:
     """桌宠的核心大脑。"""
 
-    def __init__(self, llm=None, ctx: Dict[str, Any] = None, max_turns: int = 8):
+    def __init__(self, llm=None, ctx: Dict[str, Any] = None, max_turns: int = 12, config=None):
         self.llm = llm
         self.ctx = ctx or {}
-        self.memory = Memory(max_turns=max_turns)
-        # 用来暂存"正等着用户点头确认的危险技能"，格式为 (技能名, 参数)
+        self.config = config or (self.ctx.get("config") if isinstance(self.ctx, dict) else None)
+        turns = max_turns
+        if self.config and hasattr(self.config, "get"):
+            turns = int(self.config.get("memory_turns", max_turns) or max_turns)
+        self.memory = Memory(max_turns=max(2, turns))
+        self.display_history: list[dict[str, str]] = []
         self._pending_dangerous_action: Optional[Tuple[str, dict]] = None
 
-    def _check_dangerous_confirm(self, text: str) -> Optional[str]:
-        """如果上一步有危险操作在等确认，先看看用户这句话是在"确认"还是在"取消"。"""
+    def apply_config(self, llm, config):
+        """热重载配置、模型客户端与记忆窗口大小。"""
+        self.llm = llm
+        self.config = config
+        if config and hasattr(config, "get"):
+            turns = max(2, int(config.get("memory_turns", 12) or 12))
+            self.memory.max_turns = turns
+
+    def clear_history(self):
+        self.memory.clear()
+        self.display_history.clear()
+        self._pending_dangerous_action = None
+        bus.emit(EVENT_CHAT_HISTORY_UPDATED)
+
+    def _record_turn(self, user_text: str, assistant_text: str):
+        self.memory.add("user", user_text)
+        self.memory.add("assistant", assistant_text)
+        now_str = datetime.datetime.now().strftime("%H:%M")
+        self.display_history.append({"role": "user", "text": user_text, "time": now_str})
+        self.display_history.append({"role": "assistant", "text": assistant_text, "time": now_str})
+        if len(self.display_history) > 80:
+            self.display_history = self.display_history[-80:]
+
+    def _format_confirm_payload(self, tool_name: str, tool_args: dict, desc: str) -> dict:
+        arg_preview = ""
+        if tool_args:
+            arg_preview = ", ".join(f"{k}={v}" for k, v in tool_args.items())
+        prompt_msg = f"主人，执行「{desc}」属于敏感操作，确定要执行吗？点击下方按钮或回复「确认」才会继续哦。"
+        if tool_name == "run_command" and tool_args.get("command"):
+            prompt_msg = f"敏感操作确认：\n即将执行命令：\n{tool_args['command']}\n\n请点击下方按钮或回复「确认」。"
+        return {
+            "skill": tool_name,
+            "args": dict(tool_args),
+            "description": desc,
+            "arg_preview": arg_preview,
+            "prompt": prompt_msg,
+        }
+
+    def confirm_pending(self, approved: bool) -> AgentResponse:
+        """响应图形确认弹窗按钮（或程序化确认）。"""
+        pending = self._pending_dangerous_action
+        self._pending_dangerous_action = None
+        if not pending:
+            return AgentResponse(text="当前没有等待确认的敏感操作哦~", emotion="curious")
+        tool_name, tool_args = pending
+        if not approved:
+            msg = f"好哒，已经为你取消「{tool_name}」的操作啦！"
+            self._record_turn("（点击取消）", msg)
+            return AgentResponse(text=msg, emotion="shy")
+
+        res = execute(tool_name, tool_args, ctx=self.ctx, confirmed=True)
+        final_text = self._maybe_summarize_result(tool_name, res)
+        self._record_turn("（点击确认）", final_text)
+        return AgentResponse(text=final_text, emotion=res.emotion or "happy")
+
+    def _check_dangerous_confirm(self, text: str) -> Optional[AgentResponse]:
         if not self._pending_dangerous_action:
             return None
 
         tool_name, tool_args = self._pending_dangerous_action
 
-        # 1. 用户说"算了/取消" -> 清空待办，取消操作
         if any(w in text for w in CANCEL_WORDS):
             self._pending_dangerous_action = None
-            log.info("用户明确取消了待确认的高危技能: %s", tool_name)
-            return f"好哒，已经为你取消「{tool_name}」的操作啦！"
+            log.info("用户明确取消高危技能: %s", tool_name)
+            return AgentResponse(text=f"好哒，已经为你取消「{tool_name}」的操作啦！", emotion="shy")
 
-        # 2. 用户说"确认/好" -> 清空待办，带着 confirmed=True 真正执行一次
         if any(w in text for w in CONFIRM_WORDS):
             self._pending_dangerous_action = None
-            log.info("用户授权确认执行高危技能: %s", tool_name)
+            log.info("用户文字授权高危技能: %s", tool_name)
             res = execute(tool_name, tool_args, ctx=self.ctx, confirmed=True)
-            return res.message
+            final_text = self._maybe_summarize_result(tool_name, res)
+            return AgentResponse(text=final_text, emotion=res.emotion or "happy")
 
-        # 3. 用户既没确认也没取消（可能突然聊起天气），保留待办状态，交给后面按普通对话处理
         return None
 
-    def handle(self, text: str) -> str:
-        """总入口：塞进来一句用户的话，返回桌宠最终要说出口的那句话。"""
+    def _maybe_summarize_result(self, tool_name: str, res, user_input: str = "") -> str:
+        """若技能标记 summarize_with_llm=True 且当前模型可用，请大模型自然总结工具输出。"""
+        skill_obj = REGISTRY.get(tool_name)
+        if not (res.ok and skill_obj and skill_obj.summarize_with_llm and self.llm is not None):
+            return res.message
+
+        temp = float(self.config.get("llm_temperature", 0.3)) if self.config and hasattr(self.config, "get") else 0.3
+        summary_msgs = [
+            {"role": "system", "content": resolve_persona_text(self.config) + "\n请用简短清晰的纯文本回答用户，不要输出 JSON 或 Markdown 代码块。"},
+            {
+                "role": "user",
+                "content": (
+                    f"用户原话：{user_input or '请帮我处理并总结'}\n"
+                    f"工具 {tool_name} 返回的结果如下：\n{res.message}\n\n"
+                    "请直接结合上述结果给主人一个精炼友好的回复（控制在 120 字以内）："
+                ),
+            },
+        ]
+        raw = self.llm.chat(summary_msgs, temperature=temp)
+        cleaned = strip_think_tags(raw or "")
+        return cleaned if cleaned else res.message
+
+    def handle_rich(self, text: str) -> AgentResponse:
+        """结构化主入口：返回文本 + 推荐表情 + 可选高危确认信息。"""
         user_input = (text or "").strip()
         if not user_input:
-            return ""
+            return AgentResponse(text="", emotion="idle")
 
-        # ① 先看是不是正在回答刚才的"危险操作确认"
-        confirm_reply = self._check_dangerous_confirm(user_input)
-        if confirm_reply is not None:
-            self.memory.add("user", user_input)
-            self.memory.add("assistant", confirm_reply)
-            return confirm_reply
+        confirm_resp = self._check_dangerous_confirm(user_input)
+        if confirm_resp is not None:
+            self._record_turn(user_input, confirm_resp.text)
+            return confirm_resp
 
-        # ② 问一问本地大模型 Ollama
         raw_llm_reply = None
         if self.llm is not None:
-            # 拼出完整提问：系统说明书 + 历史聊天记录 + 刚刚这一句
-            prompt_messages = [{"role": "system", "content": build_system_prompt()}]
+            prompt_messages = [{"role": "system", "content": build_system_prompt(self.config)}]
             prompt_messages.extend(self.memory.messages())
             prompt_messages.append({"role": "user", "content": user_input})
-            raw_llm_reply = self.llm.chat(prompt_messages, temperature=0.0)
+            temp = float(self.config.get("llm_temperature", 0.3)) if self.config and hasattr(self.config, "get") else 0.0
+            raw_llm_reply = self.llm.chat(prompt_messages, temperature=temp)
 
-        # ③ 如果大模型没开机或报错返回 None，立刻切换成备胎关键词规则（程序照常能用）
         if raw_llm_reply is None:
-            fallback_res = self._fallback_rule_engine(user_input)
-            self.memory.add("user", user_input)
-            self.memory.add("assistant", fallback_res)
-            return fallback_res
+            resp = self._fallback_rule_engine_rich(user_input)
+            self._record_turn(user_input, resp.text)
+            return resp
 
         cleaned_reply = strip_think_tags(raw_llm_reply)
         if not cleaned_reply:
-            fallback_res = self._fallback_rule_engine(user_input)
-            self.memory.add("user", user_input)
-            self.memory.add("assistant", fallback_res)
-            return fallback_res
+            resp = self._fallback_rule_engine_rich(user_input)
+            self._record_turn(user_input, resp.text)
+            return resp
 
-        # ④ 用第 7.2 节的超耐摔解析器，从 AI 回复里抠出技能名和参数
         tool_name, tool_args = parse_tool_call(cleaned_reply, list(REGISTRY.keys()))
 
-        # ⑤ 没抠出技能名 -> 说明 AI 在纯聊天，直接把话记进小本本并返回
-        if not tool_name:
-            chat_reply = cleaned_reply
-            self.memory.add("user", user_input)
-            self.memory.add("assistant", chat_reply)
-            return chat_reply
+        if not tool_name or tool_name not in REGISTRY:
+            emo = _infer_emotion_from_text(cleaned_reply, default="speaking")
+            self._record_turn(user_input, cleaned_reply)
+            return AgentResponse(text=cleaned_reply, emotion=emo)
 
-        # ⑥ 抠出了技能名 -> 先检查它危不危险；危险的话先挂起并反问用户确认
-        skill_obj = REGISTRY.get(tool_name)
+        skill_obj = REGISTRY[tool_name]
         if skill_obj and skill_obj.dangerous:
             self._pending_dangerous_action = (tool_name, tool_args)
-            prompt_msg = f"主人，执行「{skill_obj.description}」会打断你当前的操作，确定要执行吗？回复「确认」我就做哦。"
-            self.memory.add("user", user_input)
-            self.memory.add("assistant", prompt_msg)
-            return prompt_msg
+            payload = self._format_confirm_payload(tool_name, tool_args, skill_obj.description)
+            self._record_turn(user_input, payload["prompt"])
+            return AgentResponse(text=payload["prompt"], emotion="surprised", pending_confirm=payload)
 
-        # ⑦ 普通安全技能 -> 直接放进第 5 天的执行器跑起来
         res = execute(tool_name, tool_args, ctx=self.ctx)
-        self.memory.add("user", user_input)
-        self.memory.add("assistant", res.message)
-        return res.message
+        final_text = self._maybe_summarize_result(tool_name, res, user_input=user_input)
+        self._record_turn(user_input, final_text)
+        return AgentResponse(text=final_text, emotion=res.emotion or "happy")
+
+    def handle(self, text: str) -> str:
+        """兼容老接口：返回纯字符串回复。"""
+        return self.handle_rich(text).text
 
     def _fallback_rule_engine(self, text: str) -> str:
-        """L0 关键词兜底方案：大模型挂掉时，用正则把秒数、软件名抠出来照常跑。"""
+        return self._fallback_rule_engine_rich(text).text
+
+    def _fallback_rule_engine_rich(self, text: str) -> AgentResponse:
+        """L0 离线规则兜底引擎 —— 覆盖全部核心与扩展通用技能。"""
         log.info("走入 L0 关键词降级流水线: %s", text)
 
-        # 1. 倒计时 / 定时提醒（或者直接说了 "10秒" / "3分钟"）：真正抠出秒数！
-        duration_secs = _parse_duration_seconds(text)
-        if duration_secs is not None or re.search(r"倒计时|计时|定时|提醒", text):
-            secs = duration_secs if duration_secs is not None else 60
-            res = execute("set_timer", {"seconds": secs}, ctx=self.ctx)
-            return res.message
+        # 1. 查看 / 取消倒计时
+        if re.search(r"(?:查看|几个|有哪些|取消|停止|清空).*(?:倒计时|计时|闹钟)", text):
+            act = "cancel" if re.search(r"取消|停止|清空|关掉", text) else "list"
+            res = execute("manage_timers", {"action": act}, ctx=self.ctx)
+            return AgentResponse(text=res.message, emotion=res.emotion)
 
-        # 2. 高危锁屏：离线也要走安全确认，不能直接把屏幕锁了
+        # 2. 新建倒计时
+        duration_secs = _parse_duration_seconds(text)
+        if duration_secs is not None or re.search(r"倒计时|计时|定时|番茄钟|提醒我", text):
+            secs = duration_secs if duration_secs is not None else (1500 if "番茄" in text else 60)
+            label = "番茄钟" if "番茄" in text else "倒计时"
+            res = execute("set_timer", {"seconds": secs, "label": label}, ctx=self.ctx)
+            return AgentResponse(text=res.message, emotion=res.emotion)
+
+        # 3. 高危：锁屏
         if re.search(r"锁屏|锁定屏幕|锁一下", text):
             skill_obj = REGISTRY.get("lock_screen")
             self._pending_dangerous_action = ("lock_screen", {})
             desc = skill_obj.description if skill_obj else "锁定电脑屏幕"
-            return f"主人，执行「{desc}」会打断你当前的操作，确定要执行吗？回复「确认」我就做哦。"
+            payload = self._format_confirm_payload("lock_screen", {}, desc)
+            return AgentResponse(text=payload["prompt"], emotion="surprised", pending_confirm=payload)
 
-        # 3. 查电脑内存 / 电量 / 磁盘空间
-        if re.search(r"内存|电量|电池|硬盘|空间|电脑状态", text):
-            return execute("system_status", {}, ctx=self.ctx).message
+        # 4. 高危：电源控制（关机/重启/睡眠/取消关机）
+        if re.search(r"取消关机|取消重启", text):
+            res = execute("system_power", {"action": "cancel_shutdown"}, ctx=self.ctx, confirmed=True)
+            return AgentResponse(text=res.message, emotion="happy")
+        if re.search(r"^(?:帮我)?(?:关机|重启电脑|电脑睡眠|休眠)|(?:关机|重启)$", text):
+            act = "restart" if "重启" in text else ("sleep" if ("睡眠" in text or "休眠" in text) else "shutdown")
+            skill_obj = REGISTRY.get("system_power")
+            self._pending_dangerous_action = ("system_power", {"action": act})
+            desc = skill_obj.description if skill_obj else f"电源操作 {act}"
+            payload = self._format_confirm_payload("system_power", {"action": act}, desc)
+            return AgentResponse(text=payload["prompt"], emotion="surprised", pending_confirm=payload)
 
-        # 4. 音量与媒体控制
+        # 5. 截屏
+        if re.search(r"截屏|截图|拍个照", text):
+            res = execute("take_screenshot", {}, ctx=self.ctx)
+            return AgentResponse(text=res.message, emotion=res.emotion)
+
+        # 6. 剪贴板读写
+        if re.search(r"(?:读|看|总结|翻译).*剪贴板|剪贴板(?:里|内容)", text):
+            res = execute("read_clipboard", {}, ctx=self.ctx)
+            return AgentResponse(text=res.message, emotion=res.emotion)
+        m_copy = re.match(r"^(?:帮我)?(?:复制|写入剪贴板)\s*[:：]?\s*(.+)$", text)
+        if m_copy:
+            res = execute("write_clipboard", {"text": m_copy.group(1)}, ctx=self.ctx)
+            return AgentResponse(text=res.message, emotion=res.emotion)
+
+        # 7. 待办与便签
+        m_done = re.search(r"(?:完成|划掉|搞定)(?:第)?\s*(\d+)\s*(?:号|条)?待办|完成待办\s*(.+)", text)
+        if m_done:
+            target = m_done.group(1) or m_done.group(2)
+            res = execute("complete_note", {"target": target}, ctx=self.ctx)
+            return AgentResponse(text=res.message, emotion=res.emotion)
+        if re.search(r"(?:查看|列出|有哪些|我的).*(?:待办|便签|备忘)", text) or text.strip() in ("待办", "便签"):
+            res = execute("list_notes", {"include_done": False}, ctx=self.ctx)
+            return AgentResponse(text=res.message, emotion=res.emotion)
+        m_note = re.search(r"(?:记一下|添加待办|记个待办|记便签|提醒事项|备忘)\s*[:：]?\s*(.+)$", text)
+        if m_note:
+            res = execute("add_note", {"content": m_note.group(1)}, ctx=self.ctx)
+            return AgentResponse(text=res.message, emotion=res.emotion)
+
+        # 8. 数学计算
+        m_calc = re.search(r"(?:算一下|计算|等于多少)\s*[:：]?\s*(.+)$", text)
+        if m_calc or re.fullmatch(r"[\d\s+\-*/×÷^().]+=?", text):
+            expr = m_calc.group(1) if m_calc else text
+            res = execute("calculate", {"expression": expr}, ctx=self.ctx)
+            return AgentResponse(text=res.message, emotion=res.emotion)
+
+        # 9. 天气查询
+        m_weather = re.search(r"(.{0,8}?)(?:今天|明天)?(?:的)?天气(?:怎么样|如何)?$", text)
+        if "天气" in text and m_weather:
+            city = m_weather.group(1).replace("查一下", "").replace("看下", "").replace("帮我查", "").strip()
+            res = execute("get_weather", {"city": city}, ctx=self.ctx)
+            return AgentResponse(text=res.message, emotion=res.emotion)
+
+        # 10. 窗口管理
+        if re.search(r"显示桌面|最小化所有", text):
+            res = execute("show_desktop", {}, ctx=self.ctx)
+            return AgentResponse(text=res.message, emotion=res.emotion)
+        if re.search(r"有哪些窗口|打开了哪些窗口|列出窗口", text):
+            res = execute("list_windows", {}, ctx=self.ctx)
+            return AgentResponse(text=res.message, emotion=res.emotion)
+        m_focus = re.search(r"(?:切换到|切到|置顶)\s*([^\s，。！？~]+)\s*窗口?", text)
+        if m_focus:
+            res = execute("focus_window", {"keyword": m_focus.group(1)}, ctx=self.ctx)
+            return AgentResponse(text=res.message, emotion=res.emotion)
+
+        # 11. 查电脑状态
+        if re.search(r"内存|电量|电池|硬盘|空间|电脑状态|cpu", text, re.I):
+            res = execute("system_status", {}, ctx=self.ctx)
+            return AgentResponse(text=res.message, emotion=res.emotion)
+
+        # 12. 音量与媒体控制
         if "静音" in text:
-            return execute("media_control", {"action": "mute"}, ctx=self.ctx).message
+            res = execute("media_control", {"action": "mute"}, ctx=self.ctx)
+            return AgentResponse(text=res.message, emotion=res.emotion)
         if re.search(r"大点声|音量大|提高音量|调大.*音量|音量.*(?:调?大|高|加)", text):
-            return execute("media_control", {"action": "volume_up", "steps": 3}, ctx=self.ctx).message
+            res = execute("media_control", {"action": "volume_up", "steps": 3}, ctx=self.ctx)
+            return AgentResponse(text=res.message, emotion=res.emotion)
         if re.search(r"小点声|音量小|降低音量|调小.*音量|音量.*(?:调?小|低|减)", text):
-            return execute("media_control", {"action": "volume_down", "steps": 3}, ctx=self.ctx).message
+            res = execute("media_control", {"action": "volume_down", "steps": 3}, ctx=self.ctx)
+            return AgentResponse(text=res.message, emotion=res.emotion)
         if re.search(r"下一首|切歌", text):
-            return execute("media_control", {"action": "next"}, ctx=self.ctx).message
+            res = execute("media_control", {"action": "next"}, ctx=self.ctx)
+            return AgentResponse(text=res.message, emotion=res.emotion)
         if "上一首" in text:
-            return execute("media_control", {"action": "prev"}, ctx=self.ctx).message
+            res = execute("media_control", {"action": "prev"}, ctx=self.ctx)
+            return AgentResponse(text=res.message, emotion=res.emotion)
         if re.search(r"暂停|播放", text):
-            return execute("media_control", {"action": "play_pause"}, ctx=self.ctx).message
+            res = execute("media_control", {"action": "play_pause"}, ctx=self.ctx)
+            return AgentResponse(text=res.message, emotion=res.emotion)
 
-        # 5. 安全搜索桌面与文档文件
-        if re.search(r"找文件|搜文件|搜索文件|帮我找", text):
+        # 13. 网页 / 搜索引擎
+        m_search = re.search(r"(?:百度|必应|bing|b站|bilibili|github|知乎|谷歌)\s*(?:搜一下|搜|查一下)?\s*(.+)$", text, re.I)
+        if m_search:
+            low = text.lower()
+            eng = "bilibili" if ("b站" in low or "bilibili" in low) else (
+                "baidu" if "百度" in text else (
+                    "github" if "github" in low else (
+                        "zhihu" if "知乎" in text else ("google" if "谷歌" in text else "bing")
+                    )
+                )
+            )
+            res = execute("open_url", {"target": m_search.group(1), "engine": eng}, ctx=self.ctx)
+            return AgentResponse(text=res.message, emotion=res.emotion)
+        m_url = re.search(r"(https?://\S+)", text)
+        if m_url:
+            res = execute("open_url", {"target": m_url.group(1)}, ctx=self.ctx)
+            return AgentResponse(text=res.message, emotion=res.emotion)
+
+        # 14. 安全搜索/读取/打开文件或文件夹
+        if re.search(r"找文件夹|搜文件夹|搜索文件夹|找文件|搜文件|搜索文件|帮我找", text):
             kw = _extract_search_keyword(text)
-            scope = "desktop" if "桌面" in text else ("documents" if "文档" in text else "all")
-            return execute("search_files", {"keyword": kw, "scope": scope}, ctx=self.ctx).message
+            scope = "desktop" if "桌面" in text else ("documents" if "文档" in text else ("downloads" if "下载" in text else "all"))
+            res = execute("search_files", {"keyword": kw, "scope": scope}, ctx=self.ctx)
+            return AgentResponse(text=res.message, emotion=res.emotion)
+        m_read = re.search(r"(?:读一下|预览文件|总结文件)\s*(.+)$", text)
+        if m_read:
+            res = execute("read_file_preview", {"filename": m_read.group(1)}, ctx=self.ctx)
+            return AgentResponse(text=res.message, emotion=res.emotion)
 
-        # 6. 查时间 / 日期
+        # 15. 查时间 / 日期
         if re.search(r"几点|时间|日期|星期", text):
-            return execute("get_time", {}, ctx=self.ctx).message
+            res = execute("get_time", {}, ctx=self.ctx)
+            return AgentResponse(text=res.message, emotion=res.emotion)
 
-        # 7. 打开应用：优先抠出具体软件名
-        if re.search(r"打开|记事本|计算器|画图|浏览器", text):
-            return execute("open_app", {"name": _extract_app_name(text)}, ctx=self.ctx).message
+        # 16. 打开文件夹或常用应用
+        if re.search(r"打开(?:我的)?(?:桌面|文档|下载)(?:目录|文件夹)?$", text):
+            target = "桌面" if "桌面" in text else ("文档" if "文档" in text else "下载")
+            res = execute("open_path", {"target": target}, ctx=self.ctx)
+            return AgentResponse(text=res.message, emotion=res.emotion)
+        if re.search(r"打开|记事本|计算器|画图|浏览器|游览器", text):
+            res = execute("open_app", {"name": _extract_app_name(text)}, ctx=self.ctx)
+            return AgentResponse(text=res.message, emotion=res.emotion)
 
-        return "桌宠这会儿大脑稍微有点放空，主人说点简单的？比如问我几点、设个倒计时、或者打开记事本~"
+        # 17. 离线友好闲聊回应
+        if re.search(r"你好|哈喽|早|晚安|嗨", text):
+            return AgentResponse(text="嗨嗨~ 主人找我有事嘛？可以点【设置 → AI 大脑】连上本地或云端模型陪你畅聊哦 👋", emotion="wave")
+
+        return AgentResponse(
+            text="当前处于离线规则模式~ 你可以让我查电脑状态、定倒计时、算数学题、记待办、截屏或打开常用软件，也可以在设置里接入大模型哦~",
+            emotion="shy",
+        )

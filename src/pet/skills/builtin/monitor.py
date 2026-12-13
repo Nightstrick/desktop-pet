@@ -1,6 +1,8 @@
+"""系统硬件监控技能 —— 直接通过标准库 ctypes 读 Windows CPU 占用率、内存、电量与磁盘空间。"""
 import ctypes
-import shutil
 from ctypes import wintypes
+import shutil
+import time
 
 from pet.skills.base import skill
 
@@ -34,6 +36,34 @@ class SYSTEM_POWER_STATUS(ctypes.Structure):
     ]
 
 
+class FILETIME(ctypes.Structure):
+    _fields_ = [("dwLowDateTime", wintypes.DWORD), ("dwHighDateTime", wintypes.DWORD)]
+
+
+def _ft_to_int(ft: FILETIME) -> int:
+    return (ft.dwHighDateTime << 32) | ft.dwLowDateTime
+
+
+def _read_cpu_info() -> str:
+    try:
+        idle1, kern1, user1 = FILETIME(), FILETIME(), FILETIME()
+        idle2, kern2, user2 = FILETIME(), FILETIME(), FILETIME()
+        k32 = ctypes.windll.kernel32
+        if not k32.GetSystemTimes(ctypes.byref(idle1), ctypes.byref(kern1), ctypes.byref(user1)):
+            return ""
+        time.sleep(0.15)
+        if not k32.GetSystemTimes(ctypes.byref(idle2), ctypes.byref(kern2), ctypes.byref(user2)):
+            return ""
+        idle_delta = _ft_to_int(idle2) - _ft_to_int(idle1)
+        total_delta = (_ft_to_int(kern2) - _ft_to_int(kern1)) + (_ft_to_int(user2) - _ft_to_int(user1))
+        if total_delta <= 0:
+            return ""
+        usage = max(0.0, min(100.0, (1.0 - idle_delta / total_delta) * 100.0))
+        return f"CPU 占用 {usage:.0f}%"
+    except Exception:
+        return ""
+
+
 def _read_memory_info() -> str:
     mem = MEMORYSTATUSEX()
     mem.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
@@ -48,7 +78,6 @@ def _read_battery_info() -> str:
     power = SYSTEM_POWER_STATUS()
     if not ctypes.windll.kernel32.GetSystemPowerStatus(ctypes.byref(power)):
         return "电量未知"
-    # BatteryFlag == 128 代表台式机没有电池
     if power.BatteryFlag == 128 or power.BatteryLifePercent == 255:
         return "正在接通电源（无电池）"
     plug = "充电中" if power.ACLineStatus == 1 else "使用电池"
@@ -57,7 +86,7 @@ def _read_battery_info() -> str:
 
 @skill(
     name="system_status",
-    description="查看当前电脑的内存占用、电池电量和硬盘剩余空间",
+    description="查看当前电脑的 CPU 占用、内存占用、电池电量和硬盘剩余空间",
     parameters={
         "drive": {
             "type": "string",
@@ -65,9 +94,10 @@ def _read_battery_info() -> str:
         },
     },
     category="系统",
+    emotion="speaking",
 )
 def system_status(drive: str = "C:\\", ctx=None) -> str:
-    """汇总电脑当前健康状态，用一句简短口语报给主人。"""
+    cpu_text = _read_cpu_info()
     mem_text = _read_memory_info()
     bat_text = _read_battery_info()
 
@@ -84,4 +114,5 @@ def system_status(drive: str = "C:\\", ctx=None) -> str:
     except OSError:
         disk_text = f"{target_drive} 盘读取失败"
 
-    return f"电脑状态来啦：{mem_text}；{bat_text}；{disk_text}。"
+    parts = [p for p in (cpu_text, mem_text, bat_text, disk_text) if p]
+    return "电脑状态来啦：" + "；".join(parts) + "。"

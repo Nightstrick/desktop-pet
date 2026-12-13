@@ -1,148 +1,315 @@
+"""DesktopPet 主程序装配器 —— 串联 24 动作状态机、自主生活、10 类通用技能、AI 大脑、热键、气泡与设置中心。"""
+import random
 from PySide6.QtCore import QTimer
-from PySide6.QtWidgets import QApplication
-from pet.core.config import Config
-from pet.core import constants as C
 from PySide6.QtGui import QIcon
+from PySide6.QtWidgets import QApplication
+
+import pet.skills.builtin  # noqa: F401
+from pet.agent.agent import Agent, AgentResponse
+from pet.agent.llm import create_llm
+from pet.agent.worker import AgentWorker
+from pet.core import constants as C
 from pet.core.asset_manager import AssetManager
+from pet.core.behavior import BehaviorManager
+from pet.core.config import Config
 from pet.core.event_bus import (
-    bus, EVENT_CLICKED, EVENT_STATE_CHANGED,
-    EVENT_TOGGLE_VISIBLE, EVENT_REQUEST_QUIT,
-    EVENT_TIMER_DONE, EVENT_SKILL_RESULT,
-    EVENT_OPEN_CHAT, EVENT_TOGGLE_CHAT, EVENT_MOVED,
-    EVENT_DRAG_START, EVENT_DRAG_END, EVENT_ANIM_FINISHED,
+    bus,
+    EVENT_ANIM_FINISHED,
+    EVENT_CHAT_HISTORY_UPDATED,
+    EVENT_CLICKED,
+    EVENT_CONFIG_CHANGED,
+    EVENT_DRAG_END,
+    EVENT_DRAG_START,
+    EVENT_MOVED,
+    EVENT_OPEN_CHAT,
+    EVENT_OPEN_SETTINGS,
+    EVENT_PLAY_ANIMATION,
+    EVENT_REQUEST_QUIT,
+    EVENT_SKILL_RESULT,
+    EVENT_STATE_CHANGED,
+    EVENT_TIMER_DONE,
+    EVENT_TOGGLE_CHAT,
+    EVENT_TOGGLE_VISIBLE,
 )
 from pet.core.logging import log, setup_logging
-from pet.core.state_machine import StateMachine, PetState
-from pet.paths import SPRITES,CONFIG
+from pet.core.state_machine import PetState, STATE_META, StateMachine, parse_pet_state
+from pet.paths import CONFIG
+from pet.services.hotkey_service import HotkeyService
+from pet.services.notes_service import NotesService
 from pet.services.timer_service import TimerService
-import pet.skills.builtin
-from pet.ui.bubble import Bubble, ConfirmBubble
 from pet.skills.base import execute as run_skill
+from pet.ui.bubble import Bubble, ConfirmBubble
+from pet.ui.chat_input import ChatHistoryPopup, ChatInputBar
 from pet.ui.pet_window import PetWindow
+from pet.ui.settings_dialog import SettingsDialog
 from pet.ui.tray import Tray
-from pet.ui.chat_input import ChatInputBar
-from pet.agent.agent import Agent                         # ← 新增 Agent 大脑
-from pet.agent.llm import create_llm                       # ← 按配置创建本地 Ollama 或外接 API 客户端
-from pet.agent.worker import AgentWorker                  # ← 后台异步思考线程
-from pet.core.behavior import BehaviorManager             # ← 主动陪伴管家（打瞌睡/喝水提醒）
+
 
 class PetApp:
     def __init__(self):
         setup_logging()
-        log.info("启动桌宠")
+        log.info("启动桌宠 v2.0")
 
-                # 1. 地基零件：读写本地配置文件 + 状态机
+        # 1. 配置与 24 状态机
         self.config = Config(CONFIG)
         self.state = StateMachine(PetState.IDLE)
 
-        # 2. 桌面窗口零件：小人主窗口 + 文字气泡 + 危险确认气泡 + 悬浮输入条
-        self.window = PetWindow(fps=C.DEFAULT_FPS)
-        # 紧接在 self.window = PetWindow(...) 之后：加载素材管家、提前预切所有动画并播待机动作
+        # 2. 透明主窗口 + 素材管家（LRU 缓存）+ 悬浮 UI 组
+        fps = int(self.config.get("fps", C.DEFAULT_FPS) or C.DEFAULT_FPS)
+        self.window = PetWindow(fps=fps)
         self.assets = AssetManager()
         self.assets.preload()
         self.window.play_clip(self.assets.get(PetState.IDLE.value))
+
         self.bubble = Bubble()
         self.confirm_bubble = ConfirmBubble()
         self.chat_bar = ChatInputBar()
+        self.history_popup = ChatHistoryPopup()
         self.chat_bar.submitted.connect(self._on_chat_submitted)
+        self.chat_bar.history_toggled.connect(self._toggle_history_popup)
+        self.history_popup.quick_command.connect(self._on_quick_chip_clicked)
+        self.history_popup.clear_requested.connect(self._on_clear_history)
 
-        # 3. 后台服务：倒计时小管家（绑定给小人窗口当父对象）
+        # 3. 后台服务（多倒计时、便签待办、全局热键）
         self.timer_service = TimerService(self.window)
+        self.notes_service = NotesService()
+        self.hotkey_service = HotkeyService(on_triggered=self.open_chat_dialog, parent=self.window)
 
-        # 4. 技能要用的"工具箱" ctx（传给 execute，让技能能摸到定时器、总线和配置，但摸不到整个 app）
+        # 4. 技能工具箱
         self.skill_ctx = {
             "timer": self.timer_service,
+            "notes": self.notes_service,
             "bus": bus,
             "config": self.config,
         }
 
-        # 5. 装上 Agent 大脑
+        # 5. Agent 大脑
         self.llm = create_llm(self.config)
-        if not self.llm.is_available():
-            log.warning("检测到当前大模型客户端暂未就绪，Agent 将自动改用 L0 关键词规则兜底")
-        self.agent = Agent(llm=self.llm, ctx=self.skill_ctx)
+        self.llm_online = self._probe_llm_online()
+        self.agent = Agent(llm=self.llm, ctx=self.skill_ctx, config=self.config)
 
-        # 5.5 异步思考工人控制变量（必须存成 self._worker，防止子线程半路被回收崩溃）
         self._worker: AgentWorker | None = None
         self._is_thinking = False
+        self._settings_dlg: SettingsDialog | None = None
 
-        # 5.6 主动陪伴管家（默认 45 分钟提醒喝水，可在 pet_config.json 改）
-        break_mins = int(self.config.get("break_minutes", 45))
-        self.behavior = BehaviorManager(self.state, break_minutes=break_mins, parent=self.window)
+        # 5.5 表情/点播自动复位定时器
+        self._emotion_reset_timer = QTimer(self.window)
+        self._emotion_reset_timer.setSingleShot(True)
+        self._emotion_reset_timer.timeout.connect(self._return_to_idle_if_temp)
 
-        # 6. 右下角系统托盘图标
+        # 6. 自主生活与主动陪伴管家
+        self.behavior = BehaviorManager(
+            self.state,
+            break_minutes=int(self.config.get("break_minutes", 45)),
+            idle_to_sleep_seconds=int(self.config.get("idle_to_sleep_seconds", 180)),
+            auto_wander=bool(self.config.get("auto_wander", True)),
+            ambient_level=str(self.config.get("ambient_level", "medium")),
+            lock_position=bool(self.config.get("lock_position", False)),
+            context_sensing=bool(self.config.get("context_sensing", True)),
+            window=self.window,
+            parent=self.window,
+        )
+
+        # 7. 右下角系统托盘
         self.tray = Tray(
             self.window,
             on_toggle_visible=self.toggle_window,
             on_quit=self.quit,
-            on_chat=self.open_chat_dialog,  # ← 接入点菜单后的弹窗动作
+            on_chat=self.open_chat_dialog,
+            on_settings=self.open_settings_dialog,
+            on_random_anim=lambda: self.play_named_animation("random"),
         )
-        # 紧接在 self.tray = Tray(...) 之后：如果素材里有真人物图，顺便把托盘图标也换成小人头像
         icon_pm = self.assets.get_icon_pixmap()
         if icon_pm is not None:
             self.tray.icon.setIcon(QIcon(icon_pm))
 
-        # 7. 接好各个事件频道的电线，恢复上次关闭时的窗口位置
+        # 8. 接线、应用外观主题与恢复窗口位置
         self._wire_events()
+        self._apply_visual_settings(dict(self.config.data))
+        self._update_ai_status_dot()
+        self.hotkey_service.register(str(self.config.get("global_hotkey", "Alt+Space") or "Alt+Space"))
         self._restore_position()
 
+    def _probe_llm_online(self) -> bool:
+        if self.llm is None:
+            return False
+        ok = bool(self.llm.is_available())
+        if not ok:
+            log.warning("检测到当前大模型客户端暂未就绪，Agent 将自动改用 L0 关键词规则兜底")
+        return ok
+
+    def _update_ai_status_dot(self):
+        if self._is_thinking:
+            self.chat_bar.set_ai_status("thinking", "正在思考回复中…")
+            return
+        if self.llm is None:
+            self.chat_bar.set_ai_status("offline", "当前模式：纯离线关键词规则")
+        elif self.llm_online:
+            model_name = getattr(self.llm, "model", "")
+            self.chat_bar.set_ai_status("online", f"大模型在线：{model_name}")
+        else:
+            self.chat_bar.set_ai_status("offline", "大模型未连接，已自动降级为离线规则")
+
+    def _apply_visual_settings(self, partial: dict):
+        """即时应用外观、透明度、主题与置顶/锁定属性。"""
+        if "theme" in partial:
+            tname = str(partial["theme"] or "snow_blue")
+            self.window.set_theme(tname)
+            self.bubble.set_theme(tname)
+            self.confirm_bubble.set_theme(tname)
+            self.chat_bar.set_theme(tname)
+            self.history_popup.set_theme(tname)
+            self.history_popup.set_history(self.agent.display_history if hasattr(self, "agent") else [])
+            self.tray.set_theme(tname)
+        if "scale" in partial:
+            self.window.set_scale(float(partial["scale"]))
+            self._sync_popup_positions()
+        if "opacity" in partial:
+            self.window.set_opacity(float(partial["opacity"]))
+        if "fps" in partial:
+            self.window.set_fps_cap(int(partial["fps"]))
+        if "always_on_top" in partial:
+            self.window.set_always_on_top(bool(partial["always_on_top"]))
+        if "lock_position" in partial:
+            self.window.set_lock_position(bool(partial["lock_position"]))
+
+    def apply_settings(self):
+        """设置保存后的全量热重载（零重启生效）。"""
+        self._apply_visual_settings(dict(self.config.data))
+        self.behavior.apply_config(self.config)
+        self.llm = create_llm(self.config)
+        self.llm_online = self._probe_llm_online()
+        self.agent.apply_config(self.llm, self.config)
+        self._update_ai_status_dot()
+        self.hotkey_service.register(str(self.config.get("global_hotkey", "Alt+Space") or "Alt+Space"))
+        log.info("偏好设置已全部热更新生效")
+
     def _wire_events(self):
-        """把事件总线上的各种信号，接到对应的处理函数上。"""
         bus.on(EVENT_STATE_CHANGED, self._on_state_changed)
         bus.on(EVENT_CLICKED, self._on_clicked)
         bus.on(EVENT_TOGGLE_VISIBLE, lambda **kw: self.toggle_window())
         bus.on(EVENT_REQUEST_QUIT, lambda **kw: self.quit())
-
-        # 监听倒计时到点事件 + 技能结果广播事件 + 右键打开聊天 + 窗口拖动跟随
         bus.on(EVENT_TIMER_DONE, self._on_timer_done)
-        bus.on(EVENT_SKILL_RESULT, lambda text="", **kw: self.show_bubble(text))
+        bus.on(EVENT_SKILL_RESULT, self._on_skill_event)
         bus.on(EVENT_OPEN_CHAT, lambda **kw: self.open_chat_dialog())
         bus.on(EVENT_TOGGLE_CHAT, lambda **kw: self.toggle_chat_dialog())
+        bus.on(EVENT_OPEN_SETTINGS, lambda **kw: self.open_settings_dialog())
+        bus.on(EVENT_PLAY_ANIMATION, lambda state="random", **kw: self.play_named_animation(state))
         bus.on(EVENT_MOVED, lambda **kw: self._sync_popup_positions())
-        bus.on(EVENT_DRAG_START, lambda **kw: (self.behavior.notify_activity(), self.state.to(PetState.DRAG)))
-        bus.on(EVENT_DRAG_END, lambda **kw: (self.state.to(PetState.IDLE), self._save_position()))
+        bus.on(EVENT_DRAG_START, self._on_drag_start)
+        bus.on(EVENT_DRAG_END, self._on_drag_end)
         bus.on(EVENT_ANIM_FINISHED, self._on_anim_finished)
+        bus.on(EVENT_CHAT_HISTORY_UPDATED, self._on_history_updated)
+        bus.on(EVENT_CONFIG_CHANGED, lambda **kw: self.apply_settings())
 
-        # ---------- 配置 ----------
+    def _on_drag_start(self, **kw):
+        self.behavior.notify_activity()
+        self._emotion_reset_timer.stop()
+        self.window.set_flipped(False)
+        self.state.to(PetState.DRAG)
+
+    def _on_drag_end(self, **kw):
+        if random.random() < 0.35:
+            landing = random.choice((PetState.SURPRISED, PetState.HAPPY))
+            if not self.state.to(landing):
+                self.state.to(PetState.IDLE)
+        else:
+            self.state.to(PetState.IDLE)
+        self._save_position()
+
+    def _on_history_updated(self, **kw):
+        self.history_popup.set_history(self.agent.display_history)
+
+    def _on_skill_event(self, text: str = "", **kw):
+        if kw.get("run_skill"):
+            self.run_skill_and_show(kw["run_skill"], kw.get("run_args") or {})
+            return
+        if "set_lock" in kw:
+            locked = bool(kw["set_lock"])
+            self.config.set("lock_position", locked)
+            self.config.save()
+            self.window.set_lock_position(locked)
+            self.behavior.apply_config(self.config)
+            self.show_bubble("📌 已锁定位置（仍可对话和点按互动）" if locked else "🔓 已解锁位置，可以自由拖动啦~")
+            return
+        if text:
+            self.show_bubble(text)
+
+    # ---------- 配置 ----------
     def _restore_position(self):
         x, y = self.config.get("x"), self.config.get("y")
         if x is not None and y is not None:
-            self.window.move(int(x), int(y))
-            log.info("恢复位置 (%s, %s)", x, y)
+            screen = self.window.screen().availableGeometry()
+            nx = max(screen.left() - 60, min(int(x), screen.right() - 80))
+            ny = max(screen.top() - 40, min(int(y), screen.bottom() - 80))
+            self.window.move(nx, ny)
+            log.info("恢复位置 (%s, %s)", nx, ny)
 
     def _save_position(self):
         self.config.set("x", self.window.x())
         self.config.set("y", self.window.y())
         self.config.save()
-        log.info("保存位置 (%s, %s)", self.window.x(), self.window.y())
 
-     # ---------------- 动画状态与点击响应 ----------------
+    # ---------- 动画状态与互动 ----------
     def _on_state_changed(self, new, **kw):
-        """状态切换时，让素材管家拿对应动作剪辑播出来。"""
-        self.window.play_clip(self.assets.get(new))
+        self.assets.get_async(new, lambda clip: self.window.play_clip(clip))
 
     def _on_anim_finished(self, next_state: str = "idle", **kw):
-        """单次动作（比如 happy）播到最后一帧了，自动切回待机。"""
-        target = PetState(next_state) if next_state in [s.value for s in PetState] else PetState.IDLE
+        target = parse_pet_state(next_state, PetState.IDLE)
         self.state.to(target)
 
-    def _on_clicked(self, **kw):
-        """被点击 → 先唤醒活跃状态，再切到 happy；播完自然回 idle。"""
+    def _return_to_idle_if_temp(self):
+        if self.state.state not in (PetState.IDLE, PetState.DRAG, PetState.SLEEP, PetState.SLEEPY):
+            self.window.set_flipped(False)
+            self.state.to(PetState.IDLE)
+
+    def _trigger_emotion(self, emotion_name: str):
+        if not emotion_name or emotion_name == PetState.IDLE.value:
+            return
+        st = parse_pet_state(emotion_name, PetState.HAPPY)
+        if self.state.to(st):
+            meta = STATE_META.get(st, {})
+            if meta.get("loop"):
+                dur = int(meta.get("duration_ms") or 4500)
+                self._emotion_reset_timer.start(dur)
+
+    def play_named_animation(self, state_name: str):
+        """来自右键菜单或设置中心“动作剧场”的点播。"""
         self.behavior.notify_activity()
-        clip = self.assets.get(PetState.HAPPY.value)
-        if self.state.to(PetState.HAPPY) and clip.loop:
-            QTimer.singleShot(
-                C.HAPPY_DURATION_MS,
-                lambda: self.state.to(PetState.IDLE),
-            )
+        self._emotion_reset_timer.stop()
+        self.window.set_flipped(False)
+
+        if state_name == "random":
+            pool = [s for s in PetState if s not in (PetState.IDLE, PetState.DRAG, PetState.SLEEP)]
+            st = random.choice(pool)
+        else:
+            st = parse_pet_state(state_name, PetState.IDLE)
+
+        self.state.force_to(st)
+        meta = STATE_META.get(st, {})
+        if meta.get("loop") and st not in (PetState.IDLE, PetState.SLEEP):
+            self._emotion_reset_timer.start(int(meta.get("duration_ms") or 12000))
+        if st != PetState.IDLE:
+            self.show_bubble(f"正在表演：{meta.get('label', st.value)}", ms=2200)
+
+    def _on_clicked(self, **kw):
+        self._emotion_reset_timer.stop()
+        st, line = self.behavior.handle_poke()
+        if line:
+            self.show_bubble(line, ms=2600)
+        if STATE_META.get(st, {}).get("loop") and st != PetState.IDLE:
+            self._emotion_reset_timer.start(C.HAPPY_DURATION_MS)
+
     # ---------- 显示 / 隐藏 ----------
     def toggle_window(self):
         if self.window.isVisible():
+            self.behavior.stop_wander(restore_idle=False)
             self._save_position()
             self.window.hide()
             self.bubble.hide()
             self.confirm_bubble.hide()
             self.chat_bar.hide()
+            self.history_popup.hide()
             log.info("隐藏")
         else:
             self._restore_position()
@@ -150,66 +317,53 @@ class PetApp:
             self.window.raise_()
             self._sync_popup_positions()
             log.info("显示")
-    
-    # ---------------- 执行技能并把结果弹成气泡 ----------------
-    def run_skill_and_show(self, name: str, args: dict = None, confirmed: bool = False):
-        """跑一遍指定技能，把结果用气泡显示出来；遇到危险技能先弹确认框。"""
-        res = run_skill(name, args or {}, ctx=self.skill_ctx, confirmed=confirmed)
 
-        # 如果被门卫拦下来了（比如锁屏还没确认），就弹带按钮的气泡问主人
+    # ---------- 技能直接执行与弹窗 ----------
+    def run_skill_and_show(self, name: str, args: dict = None, confirmed: bool = False):
+        res = run_skill(name, args or {}, ctx=self.skill_ctx, confirmed=confirmed)
         if res.need_confirm:
             self.confirm_bubble.ask(
                 res.message,
-                # 主人点"确认"后，带着 confirmed=True 再重新走一遍当前函数即可通过门卫
                 lambda ok: self.run_skill_and_show(name, args, confirmed=True)
                 if ok else self.show_bubble("好哒，已为你取消该敏感操作~"),
             )
             self._position_confirm_bubble()
             return
-
-        # 正常结果：直接弹普通文字气泡
+        if res.emotion:
+            self._trigger_emotion(res.emotion)
         self.show_bubble(res.message)
 
     def _position_bubble(self):
-        """根据当前桌宠位置，把回复气泡贴近小人身体旁边且不出屏幕。"""
-        bw = max(90, self.bubble.width())
-        bh = max(38, self.bubble.height())
-        # ① 默认贴着小人右侧（往里收 60px 抵消图片四周透明空白）
-        x = self.window.x() + self.window.width() - 60
-        y = self.window.y() + 45
+        bw = max(130, self.bubble.width())
+        bh = max(46, self.bubble.height())
+        margin = max(24, int(self.window.width() * 0.16))
+        x = self.window.x() + self.window.width() - margin
+        y = self.window.y() + int(self.window.height() * 0.12)
 
-        # 拿到除掉下方任务栏之后的可视屏幕范围
         screen = self.window.screen().availableGeometry()
-
-        # ② 如果右边放不下（跑出屏幕右边界），改放到小人左侧
         if x + bw > screen.right():
-            x = self.window.x() - bw + 60
-            # ③ 如果左边也放不下，就紧贴屏幕最左边
+            x = self.window.x() - bw + margin
             if x < screen.left():
                 x = screen.left() + 10
-
-        # ④ 如果太靠屏幕底部，往上挪一挪，别被任务栏挡住
         if y + bh + 12 > screen.bottom():
             y = screen.bottom() - bh - 12
 
         self.bubble.move(x, y)
 
     def _position_confirm_bubble(self):
-        """把高危确认气泡贴近小人头顶居中（太靠顶边时自动翻到脚下）。"""
-        cb_w = max(230, self.confirm_bubble.width())
-        cb_h = max(96, self.confirm_bubble.height())
+        cb_w = max(270, self.confirm_bubble.width())
+        cb_h = max(124, self.confirm_bubble.height())
         screen = self.window.screen().availableGeometry()
 
         x = self.window.x() + (self.window.width() - cb_w) // 2
         x = max(screen.left() + 8, min(x, screen.right() - cb_w - 8))
 
-        y = self.window.y() - cb_h + 32
+        y = self.window.y() - cb_h + 24
         if y < screen.top() + 8:
-            y = self.window.y() + self.window.height() - 32
+            y = self.window.y() + self.window.height() - 24
         self.confirm_bubble.move(x, y)
 
     def _position_chat_bar(self):
-        """把悬浮输入条贴近小人脚下（靠近任务栏时自动翻到头顶）。"""
         bar_w = self.chat_bar.width()
         bar_h = self.chat_bar.height()
         screen = self.window.screen().availableGeometry()
@@ -217,13 +371,26 @@ class PetApp:
         x = self.window.x() + (self.window.width() - bar_w) // 2
         x = max(screen.left() + 8, min(x, screen.right() - bar_w - 8))
 
-        y = self.window.y() + self.window.height() - 32
+        y = self.window.y() + self.window.height() - 26
         if y + bar_h > screen.bottom() - 8:
-            y = self.window.y() - bar_h + 32
+            y = self.window.y() - bar_h + 26
         self.chat_bar.move(x, y)
+        if self.history_popup.isVisible():
+            self._position_history_popup()
+
+    def _position_history_popup(self):
+        pw = self.history_popup.width()
+        ph = self.history_popup.height()
+        screen = self.window.screen().availableGeometry()
+
+        x = self.chat_bar.x()
+        x = max(screen.left() + 8, min(x, screen.right() - pw - 8))
+        y = self.chat_bar.y() - ph - 8
+        if y < screen.top() + 8:
+            y = self.chat_bar.y() + self.chat_bar.height() + 8
+        self.history_popup.move(x, y)
 
     def _sync_popup_positions(self):
-        """拖动桌宠移动时，让正在显示的气泡、确认框、输入条一起跟着走。"""
         if self.bubble.isVisible():
             self._position_bubble()
         if self.confirm_bubble.isVisible():
@@ -231,87 +398,173 @@ class PetApp:
         if self.chat_bar.isVisible():
             self._position_chat_bar()
 
-    def show_bubble(self, text: str, ms: int = 3500):
-        """在桌宠旁边弹一个气泡；如果靠屏幕太边上，会自动换边避免跑出屏幕。"""
+    def show_bubble(self, text: str, ms: int = 4000):
         if not text:
             return
         self.bubble.show_text(text, ms)
         self._position_bubble()
 
-    def _on_timer_done(self, seconds: int, **kw):
-        """倒计时数到 0 了：头顶弹气泡 + 右下角系统通知双提醒。"""
+    def _on_timer_done(self, seconds: int, label: str = "倒计时", **kw):
         m, s = divmod(int(seconds), 60)
         time_text = f"{m} 分 {s} 秒" if m > 0 else f"{s} 秒"
+        title = f"「{label}」" if label and label != "倒计时" else ""
+        self._trigger_emotion("excited")
+        self.show_bubble(f"⏰ 叮叮当！{title}{time_text} 倒计时结束啦！", ms=6500)
+        self.tray.notify("桌宠闹钟提醒", f"主人，{title}{time_text} 的倒计时已经到点咯！")
 
-        # 1. 小人头顶弹气泡
-        self.show_bubble(f"⏰ 叮叮当！你的 {time_text} 倒计时结束啦！", ms=6000)
-        # 2. Windows 右下角弹系统通知
-        self.tray.notify("桌宠闹钟提醒", f"主人，你预定的 {time_text} 倒计时已经到点咯！")
-
+    # ---------- 对话输入、历史抽屉与设置中心 ----------
     def open_chat_dialog(self):
-        """在桌宠身边弹出悬浮圆角输入条。"""
         self.behavior.notify_activity()
         if self._is_thinking:
             self.show_bubble("等一下下嘛，我还在想刚才那个问题呢…💭", ms=2500)
             return
+        if self.state.state == PetState.IDLE:
+            self._trigger_emotion("curious")
         self._position_chat_bar()
         self.chat_bar.open_bar()
 
     def toggle_chat_dialog(self):
-        """双击开关输入框：开着就藏起来，藏着就弹出来。"""
         self.behavior.notify_activity()
         if self.chat_bar.isVisible():
             self.chat_bar.hide()
+            self.history_popup.hide()
         else:
             self.open_chat_dialog()
 
-    def _on_chat_submitted(self, user_msg: str):
-        """用户点击发送或回车后，派给后台线程思考，主线程动画完全不卡顿。"""
-        self.behavior.notify_activity()
-        if self._is_thinking:
-            self.show_bubble("等一下下嘛，我还在想刚才那个问题呢…💭", ms=2500)
-            return
+    def _toggle_history_popup(self):
+        if self.history_popup.isVisible():
+            self.history_popup.hide()
+        else:
+            self.history_popup.set_history(self.agent.display_history)
+            self._position_history_popup()
+            self.history_popup.show()
+            self.history_popup.raise_()
 
+    def _on_quick_chip_clicked(self, cmd: str):
+        self.history_popup.hide()
+        self.chat_bar.hide()
+        self._on_chat_submitted(cmd)
+
+    def _on_clear_history(self):
+        self.agent.clear_history()
+        self.show_bubble("🧹 已经清空聊天小本本啦，重新开始聊聊吧~", ms=2500)
+
+    def _start_worker(self, user_msg: str = "", confirm_approved: bool | None = None):
         self._is_thinking = True
-        self.show_bubble("大脑正在飞速运转中…💭", ms=15000)
+        self._update_ai_status_dot()
+        self._emotion_reset_timer.stop()
+        self.state.to(PetState.THINKING)
+        self.show_bubble("正在思考并处理中…💭", ms=18000)
 
-        worker = AgentWorker(self.agent, user_msg, parent=self.window)
-        worker.reply_ready.connect(self._on_agent_reply)
-        worker.failed.connect(self._on_agent_reply)
+        worker = AgentWorker(
+            self.agent,
+            user_text=user_msg,
+            confirm_approved=confirm_approved,
+            parent=self.window,
+        )
+        worker.response_ready.connect(self._on_agent_response)
         worker.finished.connect(self._on_worker_finished)
         self._worker = worker
         worker.start()
 
-    def _on_agent_reply(self, reply: str):
-        """后台线程算完答案后，安全回到主线程把结果气泡弹出来。"""
-        if reply:
-            self.show_bubble(reply, ms=5000)
+    def _on_chat_submitted(self, user_msg: str):
+        self.behavior.notify_activity()
+        self.history_popup.hide()
+        if self._is_thinking:
+            self.show_bubble("等一下下嘛，我还在想刚才那个问题呢…💭", ms=2500)
+            return
+        self._start_worker(user_msg=user_msg)
+
+    def _on_agent_response(self, resp: AgentResponse):
+        self.history_popup.set_history(self.agent.display_history)
+        if resp.pending_confirm:
+            self._trigger_emotion("surprised")
+            self.bubble.hide()
+            p = resp.pending_confirm
+            self.confirm_bubble.ask(
+                p.get("prompt", resp.text),
+                lambda ok: self._handle_confirm_button(ok),
+                title=f"敏感操作确认 · {p.get('skill', '')}",
+            )
+            self._position_confirm_bubble()
+            return
+
+        if resp.emotion:
+            self._trigger_emotion(resp.emotion)
+        else:
+            self._return_to_idle_if_temp()
+        if resp.text:
+            self.show_bubble(resp.text, ms=5500)
+
+    def _handle_confirm_button(self, approved: bool):
+        if not approved:
+            resp = self.agent.confirm_pending(False)
+            self.history_popup.set_history(self.agent.display_history)
+            self._trigger_emotion(resp.emotion)
+            self.show_bubble(resp.text, ms=3500)
+            return
+        if self._is_thinking:
+            return
+        self._start_worker(confirm_approved=True)
 
     def _on_worker_finished(self):
-        """工人下班了，解除思考锁并清理引用。"""
         self._is_thinking = False
+        self._update_ai_status_dot()
         if self._worker is not None:
             self._worker.deleteLater()
             self._worker = None
 
-    # ---- 生命周期 ----
+    def open_settings_dialog(self):
+        if self._settings_dlg is not None and self._settings_dlg.isVisible():
+            self._settings_dlg.raise_()
+            self._settings_dlg.activateWindow()
+            return
+        dlg = SettingsDialog(
+            config=self.config,
+            asset_manager=self.assets,
+            notes_service=self.notes_service,
+            timer_service=self.timer_service,
+            agent=self.agent,
+            on_live_preview=self._apply_visual_settings,
+            on_applied=self.apply_settings,
+        )
+        dlg.finished.connect(lambda _=0: setattr(self, "_settings_dlg", None))
+        self._settings_dlg = dlg
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
+
+    # ---------- 生命周期 ----------
     def start(self):
         self.window.show()
         self.window.raise_()
         self.window.activateWindow()
         self.tray.show()
         self.behavior.start()
+        self.assets.preload_background()
+        if bool(self.config.get("startup_greeting", True)):
+            pet_name = str(self.config.get("pet_name", "真白") or "真白")
+            QTimer.singleShot(350, lambda: self._play_startup_greeting(pet_name))
+
+    def _play_startup_greeting(self, pet_name: str):
+        self._trigger_emotion("wave")
+        self.show_bubble(f"嗨嗨~ {pet_name} 上班陪伴主人啦！双击我可以对话或安排任务哦", ms=4500)
 
     def quit(self):
         log.info("退出")
         self._save_position()
         self.behavior.stop()
+        self.hotkey_service.unregister()
+        self.assets.shutdown()
         if self._worker is not None and self._worker.isRunning():
             self._worker.wait(1500)
-        self.timer_service.cancel()       # ← 加：停掉计时
+        self.timer_service.cancel()
         self.tray.hide()
-        self.bubble.close()               # ← 加：关气泡
-        self.confirm_bubble.close()       # ← 加：关确认气泡
-        self.chat_bar.close()             # ← 加：关悬浮输入条
+        if self._settings_dlg is not None:
+            self._settings_dlg.close()
+        self.bubble.close()
+        self.confirm_bubble.close()
+        self.history_popup.close()
+        self.chat_bar.close()
         self.window.close()
         QApplication.quit()
