@@ -279,6 +279,7 @@ class PetWindow(QWidget):
 
         tool_menu = menu.addMenu("快捷工具")
         quick_items = [
+            ("连接校园网", "connect_campus_wifi", {}),
             ("电脑状态", "system_status", {}),
             ("屏幕截图", "take_screenshot", {}),
             ("查看待办", "list_notes", {"include_done": False}),

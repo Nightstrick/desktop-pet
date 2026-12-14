@@ -27,9 +27,36 @@ try:
     _USER32.GetForegroundWindow.restype = wintypes.HWND
     _USER32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
     _USER32.GetWindowTextW.restype = ctypes.c_int
+    _USER32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+    _USER32.GetAsyncKeyState.restype = ctypes.c_short
 except Exception as exc:
     log_swallowed("behavior.init_user32", exc)
     _USER32 = None
+
+# 仅检测真实打字按键是否有发生，严禁记录或判断具体按了哪个键；明确排除鼠标按键/滚轮/导航键
+_TYPING_VK_CODES = (
+    0x08,  # Backspace
+    0x0D,  # Enter
+    0x20,  # Space
+    *range(0x30, 0x3A),  # 0-9
+    *range(0x41, 0x5B),  # A-Z
+    *range(0x60, 0x6A),  # Numpad 0-9
+    *range(0xBA, 0xC1),  # ; = , - . / `
+    *range(0xDB, 0xE0),  # [ \ ] '
+)
+
+
+def _has_typing_key_activity() -> bool:
+    """只返回自上次轮询以来是否存在打字键按下（布尔值），绝不采集或记录具体按键。"""
+    if _USER32 is None:
+        return False
+    try:
+        for vk in _TYPING_VK_CODES:
+            if _USER32.GetAsyncKeyState(vk) & 0x8001:
+                return True
+    except Exception:
+        return False
+    return False
 
 
 def _get_last_input_tick() -> int | None:
@@ -230,9 +257,10 @@ class BehaviorManager(QObject):
         self._click_times: list[float] = []
         self._poke_idx = 0
 
-        # 打字与场景感知状态（纯时间戳+光标变化检测，零键盘记录）
+        # 打字与场景感知状态（纯时间戳+键鼠活动布尔状态，零键盘内容记录）
         self._prev_input_tick: int | None = _get_last_input_tick()
         self._prev_cursor_pos: tuple[int, int] | None = _get_cursor_pos()
+        _has_typing_key_activity()
         self._typing_streak = 0
         self._last_typing_ts = 0.0
         self._coding_active = False
@@ -250,7 +278,7 @@ class BehaviorManager(QObject):
         self._check_timer.timeout.connect(self._on_check)
 
         self._sense_timer = QTimer(self)
-        self._sense_timer.setInterval(500)
+        self._sense_timer.setInterval(400)
         self._sense_timer.timeout.connect(self._on_sense_tick)
 
         self._wander_timer = QTimer(self)
@@ -285,6 +313,7 @@ class BehaviorManager(QObject):
             self._next_ambient_ts = now + random.uniform(7.0, 14.0)
         self._prev_input_tick = _get_last_input_tick()
         self._prev_cursor_pos = _get_cursor_pos()
+        _has_typing_key_activity()
         self._check_timer.start()
         self._sense_timer.start()
 
@@ -397,7 +426,7 @@ class BehaviorManager(QObject):
         bus.emit(EVENT_MOVED)
 
     def _on_sense_tick(self):
-        """500ms 级隐私安全键鼠活跃感知：快速响应敲键盘进 coding，3 秒无输入及时打断回 IDLE。"""
+        """400ms 级隐私安全打字感知：仅对真实打字按键触发 coding，彻底屏蔽鼠标滚轮/点击/晃动误判。"""
         if not self.context_sensing or self.ambient_level == "off":
             return
 
@@ -410,17 +439,11 @@ class BehaviorManager(QObject):
             and self._prev_input_tick is not None
             and cur_tick != self._prev_input_tick
         )
-        cursor_still = (
-            cur_pos is not None
-            and self._prev_cursor_pos is not None
-            and abs(cur_pos[0] - self._prev_cursor_pos[0]) <= 8
-            and abs(cur_pos[1] - self._prev_cursor_pos[1]) <= 8
-        )
         self._prev_input_tick = cur_tick
         self._prev_cursor_pos = cur_pos
 
-        app_kind = _classify_window_title(_get_foreground_title())
-        typing_detected = tick_changed and (cursor_still or app_kind == "code")
+        has_typing_keys = _has_typing_key_activity()
+        typing_detected = tick_changed and has_typing_keys
 
         if typing_detected:
             self._last_typing_ts = now
@@ -469,7 +492,12 @@ class BehaviorManager(QObject):
 
     def _pick_weighted_ambient(self, now: float, app_kind: str = "other") -> tuple[PetState, str]:
         """基于久未播放时间、昼夜时段和当前前台窗口，均衡抽取下一步陪伴动作。"""
-        pool = [item for item in _AMBIENT_ACTIONS if item[0] != self._last_ambient_state]
+        pool = [
+            item
+            for item in _AMBIENT_ACTIONS
+            if item[0] != self._last_ambient_state
+            and not (self.context_sensing and item[0] == PetState.CODING)
+        ]
         if not pool:
             pool = list(_AMBIENT_ACTIONS)
 
@@ -486,8 +514,7 @@ class BehaviorManager(QObject):
             if st in _DAILY_COMPANION_STATES:
                 w *= 1.6
             elif st == PetState.CODING:
-                # 敲代码动作主要由真实键盘输入触发，纯粹发呆待机时大幅降低频率
-                w *= 0.15 if self.context_sensing else 0.4
+                w *= 0.15
             elif st == PetState.THINKING_MUSE:
                 w *= 0.65
             else:

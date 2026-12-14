@@ -373,6 +373,11 @@ class Agent:
         """L0 离线规则兜底引擎 —— 覆盖全部核心与扩展通用技能。"""
         log.info("走入 L0 关键词降级流水线: %s", text)
 
+        # 0. 连接 SNNU 校园网（断网/无大模型离线最优先直达）
+        if re.search(r"(?:连|连接|重连|登录|登陆|打开).*(?:校园网|snnu)|校园网(?:登录|认证|重连)?|断网了", text, re.I):
+            res = execute("connect_campus_wifi", {}, ctx=self.ctx)
+            return AgentResponse(text=res.message, emotion=res.emotion)
+
         # 1. 查看 / 取消倒计时
         if re.search(r"(?:查看|几个|有哪些|取消|停止|清空).*(?:倒计时|计时|闹钟)", text):
             act = "cancel" if re.search(r"取消|停止|清空|关掉", text) else "list"

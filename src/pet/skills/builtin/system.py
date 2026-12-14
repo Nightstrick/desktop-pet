@@ -173,6 +173,70 @@ BUILTIN_APP_ALIASES = {
     "powerpoint": "powerpnt",
 }
 
+_APP_EXE_FALLBACKS: dict[str, tuple[str, ...]] = {
+    "code": (
+        str(Path.home() / "AppData" / "Local" / "Programs" / "Microsoft VS Code" / "Code.exe"),
+        r"C:\Program Files\Microsoft VS Code\Code.exe",
+        r"C:\Program Files (x86)\Microsoft VS Code\Code.exe",
+    ),
+    "vscode": (
+        str(Path.home() / "AppData" / "Local" / "Programs" / "Microsoft VS Code" / "Code.exe"),
+        r"C:\Program Files\Microsoft VS Code\Code.exe",
+        r"C:\Program Files (x86)\Microsoft VS Code\Code.exe",
+    ),
+    "vs code": (
+        str(Path.home() / "AppData" / "Local" / "Programs" / "Microsoft VS Code" / "Code.exe"),
+        r"C:\Program Files\Microsoft VS Code\Code.exe",
+        r"C:\Program Files (x86)\Microsoft VS Code\Code.exe",
+    ),
+}
+
+_SHORTCUT_SEARCH_ALIASES: dict[str, tuple[str, ...]] = {
+    "vscode": ("visual studio code", "vscode"),
+    "vs code": ("visual studio code", "vscode"),
+    "wechat": ("微信", "wechat"),
+    "微信": ("微信", "wechat"),
+    "网易云": ("网易云音乐", "cloudmusic"),
+    "wps": ("wps office", "wps"),
+}
+
+
+def _resolve_app_executable(target: str, raw_key: str) -> str:
+    """将内置别名或裸命令进一步解析为真实 .exe / .cmd 路径或注册表 App Paths。"""
+    t = str(target or "").strip().strip('"').strip("'")
+    if not t:
+        return t
+    low_t = t.lower()
+    if low_t.startswith(("http://", "https://", "ms-settings:", "explorer ")):
+        return t
+    if Path(t).is_file():
+        return t
+
+    for cand_key in (low_t, (raw_key or "").strip().lower()):
+        for fb in _APP_EXE_FALLBACKS.get(cand_key, ()):
+            if Path(fb).is_file():
+                return fb
+
+    which_hit = shutil.which(t)
+    if which_hit:
+        return which_hit
+
+    if winreg is not None and "\\" not in t and "/" not in t:
+        exe_names = (t,) if low_t.endswith(".exe") else (f"{t}.exe", t)
+        for exe_name in exe_names:
+            subkey = rf"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\{exe_name}"
+            for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+                try:
+                    with winreg.OpenKey(hive, subkey) as k:
+                        val, _ = winreg.QueryValueEx(k, None)
+                        p = str(val or "").strip().strip('"')
+                        if p and Path(p).is_file():
+                            return p
+                except OSError:
+                    continue
+
+    return t
+
 
 _SHORTCUT_SKIP_DIRS = {
     "node_modules",
@@ -288,37 +352,53 @@ def open_app(name: str, ctx=None) -> str:
     if isinstance(custom_apps, dict):
         for k, v in custom_apps.items():
             if str(k).strip().lower() == lower_key and v:
-                target = str(v).strip()
+                target = str(v).strip().strip('"').strip("'")
                 break
 
     if target is None:
         target = BUILTIN_APP_ALIASES.get(raw_name) or BUILTIN_APP_ALIASES.get(lower_key)
 
+    shortcut_searched = False
     if target is None:
         which_path = shutil.which(raw_name)
         if which_path:
             target = which_path
 
-    shortcut_searched = False
     if target is None:
         shortcut_searched = True
-        target = _find_shortcut_match(raw_name) or raw_name
+        for q_term in _SHORTCUT_SEARCH_ALIASES.get(lower_key, (raw_name,)):
+            hit = _find_shortcut_match(q_term)
+            if hit:
+                target = hit
+                break
+        if target is None:
+            target = raw_name
+
+    target = _resolve_app_executable(target, lower_key)
 
     try:
         if target.startswith(("http://", "https://")):
             used_browser = open_url_in_browser(target, cfg)
             return f"好嘞，已通过「{used_browser}」为你打开「{raw_name}」啦！"
+        elif target.lower().endswith((".cmd", ".bat")):
+            subprocess.Popen(
+                ["cmd", "/c", target],
+                creationflags=int(getattr(subprocess, "CREATE_NO_WINDOW", 0)),
+            )
+            return f"好嘞，已经为你打开「{raw_name}」啦！"
         else:
             os.startfile(target)
             return f"好嘞，已经为你打开「{raw_name}」啦！"
     except OSError:
-        shortcut = None if shortcut_searched else _find_shortcut_match(raw_name)
-        if shortcut and shortcut != target:
-            try:
-                os.startfile(shortcut)
-                return f"在开始菜单找到并打开了「{Path(shortcut).stem}」！"
-            except OSError:
-                pass
+        if not shortcut_searched:
+            for q_term in _SHORTCUT_SEARCH_ALIASES.get(lower_key, (raw_name,)):
+                shortcut = _find_shortcut_match(q_term)
+                if shortcut and shortcut != target:
+                    try:
+                        os.startfile(shortcut)
+                        return f"在开始菜单找到并打开了「{Path(shortcut).stem}」！"
+                    except OSError:
+                        continue
         return f"小桌宠没能直接找到「{raw_name}」呢，可以在【设置 → 技能与快捷】里给它配个自定义路径~"
 
 

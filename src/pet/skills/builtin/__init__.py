@@ -1,8 +1,9 @@
-"""内置技能汇总入口 —— 导入全部 10 个技能子模块以触发 @skill 自动注册。"""
+"""内置技能汇总入口 —— 导入全部 11 个技能子模块以触发 @skill 自动注册。"""
 from pet.skills.builtin import clipboard  # noqa: F401
 from pet.skills.builtin import files      # noqa: F401
 from pet.skills.builtin import media      # noqa: F401
 from pet.skills.builtin import monitor    # noqa: F401
+from pet.skills.builtin import network    # noqa: F401
 from pet.skills.builtin import notes      # noqa: F401
 from pet.skills.builtin import productivity  # noqa: F401
 from pet.skills.builtin import shell      # noqa: F401

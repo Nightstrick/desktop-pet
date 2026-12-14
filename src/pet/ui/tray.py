@@ -28,12 +28,14 @@ class Tray:
         on_chat=None,
         on_settings=None,
         on_random_anim=None,
+        on_campus_connect=None,
     ):
         self._on_toggle = on_toggle_visible
         self._on_quit = on_quit
         self._on_chat = on_chat
         self._on_settings = on_settings
         self._on_random_anim = on_random_anim
+        self._on_campus_connect = on_campus_connect
 
         self.icon = QSystemTrayIcon(make_icon(), parent_window)
         self.icon.setToolTip("真白 · DesktopPet")
@@ -48,6 +50,9 @@ class Tray:
         act_rand = QAction("随机演一个动作", parent_window)
         act_rand.triggered.connect(self._random_anim)
 
+        act_campus = QAction("连接校园网 (SNNU)", parent_window)
+        act_campus.triggered.connect(self._campus_connect)
+
         act_settings = QAction("偏好设置", parent_window)
         act_settings.triggered.connect(self._settings)
 
@@ -57,6 +62,7 @@ class Tray:
         menu.addAction(act_show)
         menu.addAction(act_chat)
         menu.addAction(act_rand)
+        menu.addAction(act_campus)
         menu.addSeparator()
         menu.addAction(act_settings)
         menu.addSeparator()
@@ -108,6 +114,13 @@ class Tray:
                 self._on_random_anim()
         except Exception as exc:
             log_swallowed("tray.random_anim", exc)
+
+    def _campus_connect(self):
+        try:
+            if callable(self._on_campus_connect):
+                self._on_campus_connect()
+        except Exception as exc:
+            log_swallowed("tray.campus_connect", exc)
 
     def show(self):
         if not QSystemTrayIcon.isSystemTrayAvailable():

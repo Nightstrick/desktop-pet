@@ -377,7 +377,7 @@ class TestV21SearchLinksParserAndSensing(unittest.TestCase):
 
         with patch("pet.core.behavior._get_last_input_tick", side_effect=[1000, 1400, 1800]), \
              patch("pet.core.behavior._get_cursor_pos", return_value=(500, 500)), \
-             patch("pet.core.behavior._get_foreground_title", return_value="desktop-pet - Visual Studio Code"):
+             patch("pet.core.behavior._has_typing_key_activity", return_value=True):
             beh._prev_input_tick = 1000
             beh._prev_cursor_pos = (500, 500)
             beh._on_sense_tick()
@@ -391,6 +391,7 @@ class TestV21SearchLinksParserAndSensing(unittest.TestCase):
         for step in range(24):
             st, _ = beh._pick_weighted_ambient(now + step * 35.0, app_kind="other")
             self.assertNotEqual(st, beh._last_ambient_state)
+            self.assertNotEqual(st, PetState.CODING)
             beh._last_ambient_state = st
             beh._last_played_at[st] = now + step * 35.0
             picked.add(st)
@@ -490,11 +491,20 @@ class TestV21SearchLinksParserAndSensing(unittest.TestCase):
         _ensure_qapp()
         sm = StateMachine(PetState.IDLE)
         beh = BehaviorManager(sm, context_sensing=True, auto_wander=False)
-        self.assertEqual(beh._sense_timer.interval(), 500)
+        self.assertEqual(beh._sense_timer.interval(), 400)
+
+        # 仅鼠标滚轮/点击/在编辑器晃动鼠标（无真实打字按键）绝不应触发 coding
+        with patch("pet.core.behavior._get_last_input_tick", side_effect=[1100, 1200, 1300]), \
+             patch("pet.core.behavior._get_cursor_pos", return_value=(400, 400)), \
+             patch("pet.core.behavior._has_typing_key_activity", return_value=False):
+            beh._prev_input_tick = 1000
+            for _ in range(3):
+                beh._on_sense_tick()
+            self.assertEqual(sm.state, PetState.IDLE)
 
         with patch("pet.core.behavior._get_last_input_tick", side_effect=[2000, 2200, 2200]), \
              patch("pet.core.behavior._get_cursor_pos", return_value=(400, 400)), \
-             patch("pet.core.behavior._get_foreground_title", return_value="main.py - Visual Studio Code"):
+             patch("pet.core.behavior._has_typing_key_activity", side_effect=[True, True, False]):
             beh._prev_input_tick = 1800
             beh._prev_cursor_pos = (400, 400)
             beh._on_sense_tick()
@@ -502,22 +512,18 @@ class TestV21SearchLinksParserAndSensing(unittest.TestCase):
             self.assertEqual(sm.state, PetState.CODING)
             self.assertTrue(beh._coding_active)
 
-            # 模拟键盘停顿 3.1 秒 -> 下一个 500ms 感知 tick 应立即打断回 IDLE
+            # 模拟键盘停顿 3.1 秒 -> 下一个 400ms 感知 tick 应立即打断回 IDLE
             beh._last_typing_ts = time.monotonic() - 3.1
             beh._on_sense_tick()
             self.assertEqual(sm.state, PetState.IDLE)
             self.assertFalse(beh._coding_active)
 
-        # 空闲随机抽取时 coding 频率显著低于日常动作
-        coding_hits = 0
-        now = 10000.0
-        for step in range(200):
+        # context_sensing 开启时，待机随机动作完全不再抽中 coding
+        for step in range(80):
             beh._last_played_at.clear()
             beh._last_ambient_state = None
-            st, _ = beh._pick_weighted_ambient(now + step, app_kind="code")
-            if st == PetState.CODING:
-                coding_hits += 1
-        self.assertLess(coding_hits, 15)
+            st, _ = beh._pick_weighted_ambient(10000.0 + step, app_kind="code")
+            self.assertNotEqual(st, PetState.CODING)
 
     def test_ambient_thinking_muse_exits_after_loop_timeout(self):
         import time
@@ -612,6 +618,155 @@ class TestV21SearchLinksParserAndSensing(unittest.TestCase):
             self.assertEqual(len(emitted), 1)
         finally:
             bus.off(EVENT_SKILL_RESULT, listener)
+
+    def test_campus_network_service_skill_offline_and_ui(self):
+        from pet.services.campus_net import _is_online_page, login_campus_portal, normalize_portal_url
+
+        self.assertEqual(
+            normalize_portal_url("http://202.117.144.205:8605/"),
+            "http://202.117.144.205:8605/snnuportal/login.jsp",
+        )
+        self.assertEqual(
+            normalize_portal_url("http://202.117.144.205:8605/snnuportal/login.jsp"),
+            "http://202.117.144.205:8605/snnuportal/login.jsp",
+        )
+
+        class _FakePortalResp:
+            def __init__(self, url: str, body: str):
+                self._url = url
+                self._raw = body.encode("gbk")
+
+            def geturl(self):
+                return self._url
+
+            def read(self):
+                return self._raw
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        online_html = '<input type="hidden" id="account" value="42512213@unicom"/>当前登录账号登录时间：'
+        login_html = (
+            '<form action="login" method="post">'
+            '<input type="hidden" name="wlanuserip" value="10.1.2.3"/>'
+            '<input type="text" name="account"/><input type="password" name="password"/>'
+            '</form>'
+        )
+        self.assertFalse(_is_online_page("http://202.117.144.205:8605/snnuportal/login.jsp", login_html + "当前登录账号")[0])
+        self.assertEqual(_is_online_page("http://202.117.144.205:8605/snnuportal/userstatus.jsp", online_html), (True, "42512213@unicom"))
+
+        # 1) 外网真连通 + Portal 在线状态识别
+        fake_opener_online = type(
+            "_Op",
+            (),
+            {"open": staticmethod(lambda req, timeout=8: _FakePortalResp("http://202.117.144.205:8605/snnuportal/userstatus.jsp", online_html))},
+        )()
+        with patch("pet.services.campus_net.check_internet_online", return_value=(True, "")), \
+             patch("urllib.request.build_opener", return_value=fake_opener_online):
+            ok, msg, already = login_campus_portal("http://202.117.144.205:8605/", "42512213", "secret")
+            self.assertTrue(ok)
+            self.assertTrue(already)
+            self.assertIn("42512213@unicom", msg)
+
+        # 2) 外网已断开 + 陈旧 userstatus 会话 -> 先 logoff 再重新登录并校验外网恢复
+        seen_reqs = []
+        logged_off = {"done": False}
+        posted = {}
+
+        def _fake_open_stale(req, timeout=8):
+            seen_reqs.append(req.full_url)
+            if req.get_method() == "GET":
+                if "logoff" in req.full_url:
+                    logged_off["done"] = True
+                    return _FakePortalResp("http://202.117.144.205:8605/snnuportal/login.jsp", login_html)
+                if not logged_off["done"]:
+                    return _FakePortalResp("http://202.117.144.205:8605/snnuportal/userstatus.jsp", online_html)
+                return _FakePortalResp("http://202.117.144.205:8605/snnuportal/login.jsp", login_html)
+            posted["url"] = req.full_url
+            posted["body"] = req.data.decode("ascii")
+            return _FakePortalResp("http://202.117.144.205:8605/snnuportal/userstatus.jsp", online_html)
+
+        fake_opener_stale = type("_Op2", (), {"open": staticmethod(_fake_open_stale)})()
+        with patch("pet.services.campus_net.check_internet_online", side_effect=[(False, ""), (True, "")]), \
+             patch("urllib.request.build_opener", return_value=fake_opener_stale):
+            ok2, msg2, already2 = login_campus_portal("http://202.117.144.205:8605/", "42512213", "pwd123", "unicom")
+            self.assertTrue(ok2)
+            self.assertFalse(already2)
+            self.assertIn("成功", msg2)
+            self.assertTrue(any("logoff" in u for u in seen_reqs))
+            self.assertEqual(posted["url"], "http://202.117.144.205:8605/snnuportal/login")
+            self.assertIn("account=42512213", posted["body"])
+            self.assertIn("yys=unicom", posted["body"])
+
+        # 3) 验证码页面绝不绕过，返回 NEED_CAPTCHA
+        captcha_html = '<form action="login"><input name="account"/><input name="password"/><input name="checkcode"/></form>'
+        fake_opener_cap = type(
+            "_Op3",
+            (),
+            {"open": staticmethod(lambda req, timeout=8: _FakePortalResp("http://202.117.144.205:8605/snnuportal/login.jsp", captcha_html))},
+        )()
+        with patch("pet.services.campus_net.check_internet_online", return_value=(False, "")), \
+             patch("urllib.request.build_opener", return_value=fake_opener_cap):
+            ok3, msg3, _ = login_campus_portal("http://202.117.144.205:8605/", "42512213", "pwd123")
+            self.assertFalse(ok3)
+            self.assertTrue(msg3.startswith("NEED_CAPTCHA:"))
+
+        # 4) 离线规则直达 + SettingsDialog 收集 campus_* 字段
+        with patch("pet.skills.builtin.network.connect_campus_network", return_value=(True, "已成功登录 SNNU", False)):
+            ag = Agent(llm=None, ctx={})
+            self.assertIn("SNNU", ag.handle("连接校园网"))
+
+        _ensure_qapp()
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Config(Path(td) / "cfg.json")
+            am = AssetManager(max_cached_clips=2)
+            am.preload(["idle"])
+            dlg = SettingsDialog(config=cfg, asset_manager=am)
+            dlg.ed_campus_account.setText("42512213")
+            dlg.ed_campus_password.setText("secret_pw")
+            dlg.sw_campus_auto.setChecked(False)
+            collected = dlg._collect_settings()
+            self.assertEqual(collected["campus_ssid"], "SNNU")
+            self.assertEqual(collected["campus_account"], "42512213")
+            self.assertEqual(collected["campus_password"], "secret_pw")
+            self.assertFalse(collected["campus_auto_reconnect"])
+            dlg.close()
+
+    def test_open_app_vscode_and_quoted_custom_path(self):
+        from pet.skills.builtin.system import _APP_EXE_FALLBACKS, _resolve_app_executable
+
+        with tempfile.TemporaryDirectory() as td:
+            fake_code = Path(td) / "Code.exe"
+            fake_code.write_text("stub", encoding="utf-8")
+            with patch.dict(_APP_EXE_FALLBACKS, {"code": (str(fake_code),)}, clear=False), \
+                 patch("os.startfile") as mock_start:
+                r = execute("open_app", {"name": "vscode"})
+                self.assertTrue(r.ok)
+                self.assertIn("已", r.message)
+                mock_start.assert_called_once_with(str(fake_code))
+
+            # .cmd 脚本用 cmd /c 静默启动而非 os.startfile 报错
+            fake_cmd = Path(td) / "code.cmd"
+            fake_cmd.write_text("@echo off", encoding="utf-8")
+            with patch.dict(_APP_EXE_FALLBACKS, {"code": (), "vscode": (), "vs code": ()}, clear=False), \
+                 patch("shutil.which", return_value=str(fake_cmd)), \
+                 patch("subprocess.Popen") as mock_popen:
+                r2 = execute("open_app", {"name": "vscode"})
+                self.assertTrue(r2.ok)
+                mock_popen.assert_called_once()
+                self.assertEqual(mock_popen.call_args[0][0][:3], ["cmd", "/c", str(fake_cmd)])
+
+        cfg = Config(r"C:\non_existent_v2_cfg.json")
+        cfg.set("custom_apps", {"反重力": r'"C:\Apps\Antigravity.lnk"'})
+        with patch("os.startfile") as mock_start2:
+            r3 = execute("open_app", {"name": "反重力"}, ctx={"config": cfg})
+            self.assertTrue(r3.ok)
+            mock_start2.assert_called_once_with(r"C:\Apps\Antigravity.lnk")
+
+        self.assertTrue(isinstance(_resolve_app_executable("notepad", "记事本"), str))
 
 
 if __name__ == "__main__":

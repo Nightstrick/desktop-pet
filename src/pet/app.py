@@ -1,7 +1,7 @@
 """DesktopPet 主程序装配器 —— 串联 24 动作状态机、自主生活、10 类通用技能、AI 大脑、热键、气泡与设置中心。"""
 import random
 import time
-from PySide6.QtCore import QTimer
+from PySide6.QtCore import QThread, QTimer, Signal
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication
 
@@ -35,6 +35,7 @@ from pet.core.event_bus import (
 from pet.core.logging import log, setup_logging
 from pet.core.state_machine import PetState, STATE_META, StateMachine, parse_pet_state
 from pet.paths import CONFIG
+from pet.services.campus_net import connect_campus_network
 from pet.services.hotkey_service import HotkeyService
 from pet.services.notes_service import NotesService
 from pet.services.timer_service import TimerService
@@ -44,6 +45,20 @@ from pet.ui.chat_input import ChatHistoryPopup, ChatInputBar
 from pet.ui.pet_window import PetWindow
 from pet.ui.settings_dialog import SettingsDialog
 from pet.ui.tray import Tray
+
+
+class _CampusConnectWorker(QThread):
+    """后台执行校园网 Wi-Fi 与 Portal 登录，避免阻塞桌面动画。"""
+
+    done = Signal(bool, str, bool)
+
+    def __init__(self, config, parent=None):
+        super().__init__(parent)
+        self.config = dict(getattr(config, "data", config) or {})
+
+    def run(self):
+        ok, msg, already_online = connect_campus_network(self.config)
+        self.done.emit(ok, msg, already_online)
 
 
 class PetApp:
@@ -116,11 +131,17 @@ class PetApp:
             parent=self.window,
         )
 
-        # 6.5 待办提醒巡检定时器（15 秒精度）
+        # 6.5 待办提醒巡检定时器（15 秒精度）& 合盖唤醒检测定时器（5 秒精度）
         self._last_todo_periodic_ts = time.monotonic()
         self._note_reminder_timer = QTimer(self.window)
         self._note_reminder_timer.setInterval(15000)
         self._note_reminder_timer.timeout.connect(self._check_note_reminders)
+
+        self._last_wall_ts = time.time()
+        self._campus_worker: _CampusConnectWorker | None = None
+        self._wake_timer = QTimer(self.window)
+        self._wake_timer.setInterval(5000)
+        self._wake_timer.timeout.connect(self._check_system_wake)
 
         # 7. 右下角系统托盘
         self.tray = Tray(
@@ -130,6 +151,7 @@ class PetApp:
             on_chat=self.open_chat_dialog,
             on_settings=self.open_settings_dialog,
             on_random_anim=lambda: self.play_named_animation("random"),
+            on_campus_connect=lambda: self.connect_campus_async(silent_if_online=False),
         )
         icon_pm = self.assets.get_icon_pixmap()
         if icon_pm is not None:
@@ -234,6 +256,9 @@ class PetApp:
         self.history_popup.set_history(self.agent.display_history)
 
     def _on_skill_event(self, text: str = "", **kw):
+        if kw.get("run_skill") == "connect_campus_wifi":
+            self.connect_campus_async(silent_if_online=False)
+            return
         if kw.get("run_skill"):
             self.run_skill_and_show(kw["run_skill"], kw.get("run_args") or {})
             return
@@ -574,6 +599,41 @@ class PetApp:
                     self.show_bubble(summary, ms=7500)
                     self.tray.notify("真白 · 待办汇总", summary)
 
+    def connect_campus_async(self, silent_if_online: bool = False):
+        """后台发起 SNNU 校园网连接与认证。"""
+        if self._campus_worker is not None and self._campus_worker.isRunning():
+            if not silent_if_online:
+                self.show_bubble("正在连接校园网，请稍等一两秒~", ms=2500)
+            return
+        if not silent_if_online:
+            self.show_bubble("正在检查并连接 SNNU 校园网…🌐", ms=6000)
+
+        w = _CampusConnectWorker(self.config, parent=self.window)
+        w.done.connect(lambda ok, msg, online: self._on_campus_connect_done(ok, msg, online, silent_if_online))
+        w.finished.connect(w.deleteLater)
+        w.finished.connect(lambda: setattr(self, "_campus_worker", None))
+        self._campus_worker = w
+        w.start()
+
+    def _on_campus_connect_done(self, ok: bool, msg: str, already_online: bool, silent_if_online: bool):
+        if silent_if_online and already_online:
+            return
+        self._trigger_emotion("happy" if ok else "sad")
+        if msg:
+            self.show_bubble(msg, ms=6500)
+
+    def _check_system_wake(self):
+        """通过挂钟时间跳变感知电脑刚从合盖/睡眠唤醒，自动静默重连校园网。"""
+        now_wall = time.time()
+        gap = now_wall - self._last_wall_ts
+        self._last_wall_ts = now_wall
+        if gap >= 15.0 and bool(self.config.get("campus_auto_reconnect", True)):
+            acc = str(self.config.get("campus_account", "") or "").strip()
+            pwd = str(self.config.get("campus_password", "") or "").strip()
+            if acc and pwd:
+                log.info("检测到系统睡眠/合盖唤醒（跨度 %.1f 秒），4 秒后自动重连校园网", gap)
+                QTimer.singleShot(4000, lambda: self.connect_campus_async(silent_if_online=True))
+
     # ---------- 生命周期 ----------
     def start(self):
         self.window.show()
@@ -582,6 +642,8 @@ class PetApp:
         self.tray.show()
         self.behavior.start()
         self._note_reminder_timer.start()
+        self._last_wall_ts = time.time()
+        self._wake_timer.start()
         self.assets.preload_background()
         if bool(self.config.get("startup_greeting", True)):
             pet_name = str(self.config.get("pet_name", "真白") or "真白")
@@ -597,6 +659,10 @@ class PetApp:
         self.behavior.stop()
         if self._note_reminder_timer.isActive():
             self._note_reminder_timer.stop()
+        if self._wake_timer.isActive():
+            self._wake_timer.stop()
+        if self._campus_worker is not None and self._campus_worker.isRunning():
+            self._campus_worker.wait(1500)
         self.hotkey_service.unregister()
         self.assets.shutdown()
         if self._worker is not None and self._worker.isRunning():

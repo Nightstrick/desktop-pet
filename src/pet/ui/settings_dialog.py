@@ -31,6 +31,7 @@ from pet.core.event_bus import bus, EVENT_CONFIG_CHANGED, EVENT_PLAY_ANIMATION
 from pet.core.logging import log_swallowed
 from pet.core.state_machine import PetState, STATE_META
 from pet.paths import CONFIG
+from pet.services.campus_net import CAMPUS_CARRIERS, DEFAULT_PORTAL_URL, connect_campus_network
 from pet.skills.base import REGISTRY
 from pet.skills.builtin.system import BROWSER_PRESETS
 from pet.ui.icons import make_icon
@@ -143,6 +144,23 @@ class _ProbeWorker(QThread):
                 self.done.emit(True, "当前选择了纯离线关键词兜底模式，无需联网。", [])
         except Exception as exc:
             self.done.emit(False, f"连接测试失败：{exc}", [])
+
+
+class _CampusTestWorker(QThread):
+    """后台连接并认证 SNNU 校园网，避免测试按钮卡住设置界面。"""
+
+    done = Signal(bool, str)
+
+    def __init__(self, cfg_dict: dict, parent=None):
+        super().__init__(parent)
+        self.cfg_dict = dict(cfg_dict)
+
+    def run(self):
+        try:
+            ok, msg, _ = connect_campus_network(self.cfg_dict)
+            self.done.emit(ok, msg)
+        except Exception as exc:
+            self.done.emit(False, f"校园网认证测试异常：{exc}")
 
 
 class _SwatchBadge(QWidget):
@@ -262,6 +280,7 @@ class SettingsDialog(QDialog):
         self._provider = str(config.get("llm_provider", "ollama") or "ollama").lower()
         self._saved_committed = False
         self._probe_worker: Optional[_ProbeWorker] = None
+        self._campus_worker: Optional[_CampusTestWorker] = None
 
         self._switches: list[ToggleSwitch] = []
         self._inset_groups: list[InsetGroup] = []
@@ -874,6 +893,59 @@ class SettingsDialog(QDialog):
         self._add_control_row(grp_web, "默认搜索引擎", self.cmb_search_engine)
         lay.addWidget(grp_web)
 
+        self._add_group_title(lay, "校园网认证（SNNU · 离线可用）")
+        grp_campus = self._make_inset_group()
+        self.ed_campus_ssid = QLineEdit(page)
+        self.ed_campus_ssid.setPlaceholderText("SNNU")
+        self._add_control_row(grp_campus, "校园网 Wi-Fi 名称", self.ed_campus_ssid)
+
+        self.ed_campus_url = QLineEdit(page)
+        self.ed_campus_url.setPlaceholderText(DEFAULT_PORTAL_URL)
+        self._add_control_row(grp_campus, "认证登录网址", self.ed_campus_url)
+
+        self.ed_campus_account = QLineEdit(page)
+        self.ed_campus_account.setPlaceholderText("输入学号或校园网账号")
+        self._add_control_row(grp_campus, "校园网账号", self.ed_campus_account)
+
+        w_cpwd, l_cpwd = self._make_row_widget()
+        lbl_cpwd = QLabel("校园网密码", w_cpwd)
+        lbl_cpwd.setFixedWidth(156)
+        self.ed_campus_password = QLineEdit(w_cpwd)
+        self.ed_campus_password.setEchoMode(QLineEdit.EchoMode.Password)
+        self.ed_campus_password.setPlaceholderText("本地保存在 pet_config.json，不提交 Git")
+        self.btn_toggle_campus_pwd = QPushButton("", w_cpwd)
+        self.btn_toggle_campus_pwd.setFixedSize(30, 30)
+        self.btn_toggle_campus_pwd.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_toggle_campus_pwd.clicked.connect(self._toggle_campus_pwd_visibility)
+        l_cpwd.addWidget(lbl_cpwd)
+        l_cpwd.addWidget(self.ed_campus_password, 1)
+        l_cpwd.addWidget(self.btn_toggle_campus_pwd)
+        grp_campus.add_row(w_cpwd)
+
+        self.cmb_campus_carrier = QComboBox(page)
+        for c_val, c_label in CAMPUS_CARRIERS:
+            self.cmb_campus_carrier.addItem(c_label, c_val)
+        self._add_control_row(grp_campus, "网络出口运营商", self.cmb_campus_carrier)
+
+        self.sw_campus_auto = self._add_toggle_row(
+            grp_campus,
+            "电脑合盖唤醒后自动重连校园网",
+            "填好账号密码后，合盖唤醒自动检测 SNNU 在线状态并静默重连（无需大模型）",
+        )
+
+        w_ct, l_ct = self._make_row_widget()
+        self.btn_test_campus = QPushButton("立即测试连接校园网", w_ct)
+        self.btn_test_campus.setProperty("class", "SoftBtn")
+        self.btn_test_campus.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_test_campus.clicked.connect(self._test_campus_connect)
+        self.lbl_campus_status = QLabel("支持直接对真白说「连接校园网」或在右键快捷工具触发。", w_ct)
+        self.lbl_campus_status.setProperty("class", "Muted")
+        self.lbl_campus_status.setWordWrap(True)
+        l_ct.addWidget(self.btn_test_campus)
+        l_ct.addWidget(self.lbl_campus_status, 1)
+        grp_campus.add_row(w_ct)
+        lay.addWidget(grp_campus)
+
         by_cat: dict[str, list] = {}
         for sk in REGISTRY.values():
             by_cat.setdefault(sk.category, []).append(sk)
@@ -1115,6 +1187,15 @@ class SettingsDialog(QDialog):
         idx_se = self.cmb_search_engine.findData(se_key)
         self.cmb_search_engine.setCurrentIndex(idx_se if idx_se >= 0 else 0)
 
+        self.ed_campus_ssid.setText(str(c.get("campus_ssid", "SNNU") or "SNNU"))
+        self.ed_campus_url.setText(str(c.get("campus_portal_url", DEFAULT_PORTAL_URL) or DEFAULT_PORTAL_URL))
+        self.ed_campus_account.setText(str(c.get("campus_account", "") or ""))
+        self.ed_campus_password.setText(str(c.get("campus_password", "") or ""))
+        c_carrier = str(c.get("campus_carrier", "unicom") or "")
+        idx_cc = self.cmb_campus_carrier.findData(c_carrier)
+        self.cmb_campus_carrier.setCurrentIndex(idx_cc if idx_cc >= 0 else 0)
+        self.sw_campus_auto.setChecked(bool(c.get("campus_auto_reconnect", True)))
+
         disabled = set(c.get("disabled_skills", []) or [])
         for name, sw in self._skill_switches.items():
             sw.setChecked(name not in disabled)
@@ -1187,6 +1268,7 @@ class SettingsDialog(QDialog):
         self.btn_rand_anim.setIcon(make_icon("shuffle", t["text"], 14))
         self.btn_idle_anim.setIcon(make_icon("home", t["text"], 14))
         self.btn_toggle_key.setIcon(make_icon("eye", t["text_muted"], 14))
+        self.btn_toggle_campus_pwd.setIcon(make_icon("eye", t["text_muted"], 14))
         self.btn_probe.setIcon(make_icon("search", t["text"], 14))
         self.btn_clear_mem.setIcon(make_icon("trash", t["text_muted"], 14))
         self.btn_add_dir.setIcon(make_icon("folder", t["text"], 14))
@@ -1231,6 +1313,36 @@ class SettingsDialog(QDialog):
             self.ed_api_key.setEchoMode(QLineEdit.EchoMode.Normal)
         else:
             self.ed_api_key.setEchoMode(QLineEdit.EchoMode.Password)
+
+    def _toggle_campus_pwd_visibility(self):
+        if self.ed_campus_password.echoMode() == QLineEdit.EchoMode.Password:
+            self.ed_campus_password.setEchoMode(QLineEdit.EchoMode.Normal)
+        else:
+            self.ed_campus_password.setEchoMode(QLineEdit.EchoMode.Password)
+
+    def _test_campus_connect(self):
+        if self._campus_worker is not None and self._campus_worker.isRunning():
+            return
+        self.btn_test_campus.setEnabled(False)
+        self.lbl_campus_status.setText("正在检查 Wi-Fi 与校园网认证状态…")
+        payload = {
+            "campus_ssid": self.ed_campus_ssid.text().strip() or "SNNU",
+            "campus_portal_url": self.ed_campus_url.text().strip() or DEFAULT_PORTAL_URL,
+            "campus_account": self.ed_campus_account.text().strip(),
+            "campus_password": self.ed_campus_password.text(),
+            "campus_carrier": str(self.cmb_campus_carrier.currentData() or ""),
+            "preferred_browser": str(self.cmb_browser.currentData() or "system"),
+            "custom_browser_path": self.ed_custom_browser.text().strip(),
+        }
+        w = _CampusTestWorker(payload, parent=self)
+        w.done.connect(self._on_campus_test_done)
+        w.finished.connect(lambda: setattr(self, "_campus_worker", None))
+        self._campus_worker = w
+        w.start()
+
+    def _on_campus_test_done(self, ok: bool, msg: str):
+        self.btn_test_campus.setEnabled(True)
+        self.lbl_campus_status.setText(("[成功] " if ok else "[提示] ") + msg)
 
     def _probe_llm(self):
         if self._probe_worker is not None and self._probe_worker.isRunning():
@@ -1481,6 +1593,12 @@ class SettingsDialog(QDialog):
             "preferred_browser": str(self.cmb_browser.currentData() or "system"),
             "custom_browser_path": self.ed_custom_browser.text().strip(),
             "default_search_engine": str(self.cmb_search_engine.currentData() or "bing"),
+            "campus_ssid": self.ed_campus_ssid.text().strip() or "SNNU",
+            "campus_portal_url": self.ed_campus_url.text().strip() or DEFAULT_PORTAL_URL,
+            "campus_account": self.ed_campus_account.text().strip(),
+            "campus_password": self.ed_campus_password.text(),
+            "campus_carrier": str(self.cmb_campus_carrier.currentData() or ""),
+            "campus_auto_reconnect": self.sw_campus_auto.isChecked(),
             "disabled_skills": disabled_skills,
             "custom_apps": custom_apps,
             "extra_search_dirs": extra_dirs,
@@ -1515,4 +1633,6 @@ class SettingsDialog(QDialog):
             self._timer_refresh.stop()
         if self._probe_worker is not None and self._probe_worker.isRunning():
             self._probe_worker.wait(500)
+        if self._campus_worker is not None and self._campus_worker.isRunning():
+            self._campus_worker.wait(500)
         super().closeEvent(event)
