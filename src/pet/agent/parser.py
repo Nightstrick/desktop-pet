@@ -78,8 +78,6 @@ def parse_tool_call(reply: str, registry_names: List[str] = None) -> Tuple[Optio
 
     # ---------------- 第 1 层：直接当标准 JSON 硬解（最理想情况） ----------------
     obj = None
-    from_embedded = False
-    outside_text = ""
     try:
         obj = json.loads(cleaned_str)
     except json.JSONDecodeError:
@@ -91,10 +89,10 @@ def parse_tool_call(reply: str, registry_names: List[str] = None) -> Tuple[Optio
         if span:
             start_idx, end_idx, extracted_frag = span
             outside_text = (cleaned_str[:start_idx] + cleaned_str[end_idx:]).strip()
-            # 如果外面包了一大段多行科普/长文，说明大概率是在解释或举例而非真要调工具
-            if len(outside_text) > 60 or (outside_text.count("\n") >= 2):
+            # 仅当 {...} 嵌在长篇多行自然语言中间（start_idx > 0）时才判为讲解举例；
+            # 若整条回复首行直接以 {...} 开头，即使模型后面多唠叨了几句仍应正常解析，避免把原始 JSON 漏到气泡里
+            if start_idx > 0 and (len(outside_text) > 60 or outside_text.count("\n") >= 2):
                 return None, {}
-            from_embedded = True
             try:
                 obj = json.loads(extracted_frag)
             except json.JSONDecodeError:

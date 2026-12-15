@@ -768,6 +768,35 @@ class TestV21SearchLinksParserAndSensing(unittest.TestCase):
 
         self.assertTrue(isinstance(_resolve_app_executable("notepad", "记事本"), str))
 
+    def test_custom_app_prompt_direct_dispatch_and_leading_json_parser(self):
+        cfg = Config(r"C:\non_existent_v2_cfg.json")
+        cfg.set("custom_apps", {"反重力": r"C:\Apps\Antigravity.lnk"})
+
+        sp = build_system_prompt(cfg)
+        self.assertIn("反重力", sp)
+        self.assertIn("open_app", sp)
+
+        class _NeverCalledLLM:
+            def chat(self, *a, **kw):
+                raise AssertionError("自定义软件精确指令不应走 LLM 猜测")
+
+        ag = Agent(llm=_NeverCalledLLM(), ctx={"config": cfg}, config=cfg)
+        with patch("os.startfile") as mock_start:
+            r1 = ag.handle("反重力")
+            r2 = ag.handle("帮我打开反重力")
+            self.assertIn("反重力", r1)
+            self.assertIn("反重力", r2)
+            self.assertEqual(mock_start.call_count, 2)
+
+        # 大模型首行输出 JSON 后又追加自然语言时，必须仍能解析工具而不把 JSON 漏进气泡
+        leaked = (
+            '{"tool": "search_files", "args": {"keyword": "反重力", "scope": "desktop"}}\n\n'
+            '主人，桌面没搜到叫「反重力」的文件或软件呢，文档和下载目录要不要也搜一下？'
+        )
+        t_name, t_args = parse_tool_call(leaked, list(REGISTRY.keys()))
+        self.assertEqual(t_name, "search_files")
+        self.assertEqual(t_args, {"keyword": "反重力", "scope": "desktop"})
+
 
 if __name__ == "__main__":
     unittest.main()

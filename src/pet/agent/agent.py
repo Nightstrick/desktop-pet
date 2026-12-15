@@ -59,12 +59,22 @@ def resolve_persona_text(config=None) -> str:
 
 
 def build_system_prompt(config=None) -> str:
-    """拼出写给 AI 的完整岗位说明书（人设 + 已启用技能清单 + 平衡正反例 Few-Shot 范例）。"""
+    """拼出写给 AI 的完整岗位说明书（人设 + 已启用技能清单 + 用户自定义软件别名 + 平衡正反例 Few-Shot 范例）。"""
     persona_line = resolve_persona_text(config)
+    custom_apps = config.get("custom_apps", {}) if config and hasattr(config, "get") else {}
+    custom_block = ""
+    if isinstance(custom_apps, dict):
+        keys = [str(k).strip() for k, v in custom_apps.items() if str(k).strip() and str(v or "").strip()]
+        if keys:
+            custom_block = (
+                "\n【用户已配置的自定义软件别名（提到或要求打开以下名字时，直接调用 open_app）】\n"
+                + "、".join(keys)
+                + "\n"
+            )
     return f"""{persona_line}
 
 你可以使用以下电脑技能：
-{skill_list_text(config)}
+{skill_list_text(config)}{custom_block}
 
 【什么时候调用技能】
 只有当用户明确要求你“查询某项即时电脑数据或执行一个具体操作”时，才输出技能调用 JSON。
@@ -166,6 +176,31 @@ def _parse_duration_seconds(text: str) -> Optional[int]:
             total += val
 
     return max(1, total) if matched and total > 0 else None
+
+
+def _match_custom_app_shortcut(user_input: str, config=None) -> Optional[str]:
+    """精确识别用户配置的自定义软件别名（如「反重力」或「打开反重力」），直达 open_app 不靠大模型猜。"""
+    if not config or not hasattr(config, "get"):
+        return None
+    custom_apps = config.get("custom_apps", {})
+    if not isinstance(custom_apps, dict) or not custom_apps:
+        return None
+
+    cleaned = re.sub(r"[，。！？!?.~\s]+$", "", (user_input or "").strip())
+    if not cleaned:
+        return None
+    stripped = re.sub(r"^(?:帮我|请)?(?:打开|启动|运行)(?:一下)?\s*", "", cleaned).strip()
+    low_c = cleaned.lower()
+    low_s = stripped.lower()
+
+    for k, v in custom_apps.items():
+        ks = str(k).strip()
+        if not ks or not str(v or "").strip():
+            continue
+        lk = ks.lower()
+        if low_c == lk or low_s == lk:
+            return ks
+    return None
 
 
 def _extract_app_name(text: str) -> str:
@@ -323,6 +358,12 @@ class Agent:
         if confirm_resp is not None:
             self._record_turn(user_input, confirm_resp.text)
             return confirm_resp
+
+        custom_key = _match_custom_app_shortcut(user_input, self.config)
+        if custom_key is not None:
+            res = execute("open_app", {"name": custom_key}, ctx=self.ctx)
+            self._record_turn(user_input, res.message)
+            return AgentResponse(text=res.message, emotion=res.emotion or "happy")
 
         raw_llm_reply = None
         if self.llm is not None:
