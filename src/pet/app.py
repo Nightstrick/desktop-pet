@@ -23,10 +23,14 @@ from pet.core.event_bus import (
     EVENT_DRAG_START,
     EVENT_MOVED,
     EVENT_OPEN_CHAT,
+    EVENT_OPEN_CHAT_WINDOW,
+    EVENT_OPEN_NOTES,
     EVENT_OPEN_SETTINGS,
+    EVENT_OPEN_TIMER,
     EVENT_PLAY_ANIMATION,
     EVENT_REQUEST_QUIT,
     EVENT_SKILL_RESULT,
+    EVENT_START_SCREENSHOT,
     EVENT_STATE_CHANGED,
     EVENT_TIMER_DONE,
     EVENT_TOGGLE_CHAT,
@@ -34,7 +38,7 @@ from pet.core.event_bus import (
 )
 from pet.core.logging import log, setup_logging
 from pet.core.state_machine import PetState, STATE_META, StateMachine, parse_pet_state
-from pet.paths import CONFIG
+from pet.paths import CONFIG, HISTORY_FILE
 from pet.services.campus_net import connect_campus_network
 from pet.services.hotkey_service import HotkeyService
 from pet.services.notes_service import NotesService
@@ -42,8 +46,13 @@ from pet.services.timer_service import TimerService
 from pet.skills.base import execute as run_skill
 from pet.ui.bubble import Bubble, ConfirmBubble
 from pet.ui.chat_input import ChatHistoryPopup, ChatInputBar
+from pet.ui.chat_window import ChatWindow
+from pet.ui.notes_window import NotesWindow
 from pet.ui.pet_window import PetWindow
+from pet.ui.quick_menu import PetQuickMenu
+from pet.ui.screenshot_tool import PinnedScreenshotWidget, RegionCaptureOverlay
 from pet.ui.settings_dialog import SettingsDialog
+from pet.ui.timer_window import TimerWindow
 from pet.ui.tray import Tray
 
 
@@ -84,14 +93,47 @@ class PetApp:
         self.confirm_bubble = ConfirmBubble()
         self.chat_bar = ChatInputBar()
         self.history_popup = ChatHistoryPopup()
+        self.chat_window = ChatWindow(asset_manager=self.assets)
         self.chat_bar.submitted.connect(self._on_chat_submitted)
         self.chat_bar.history_toggled.connect(self._toggle_history_popup)
+        self.chat_bar.expand_requested.connect(self._on_compact_to_window)
         self.history_popup.quick_command.connect(self._on_quick_chip_clicked)
         self.history_popup.clear_requested.connect(self._on_clear_history)
+        self.chat_window.submitted.connect(self._on_chat_submitted)
+        self.chat_window.compact_requested.connect(self._on_expand_to_compact)
+        self.chat_window.clear_requested.connect(self._on_clear_history)
+        self.chat_window.open_notes_requested.connect(self.open_notes_window)
+        self.chat_window.open_timer_requested.connect(self.open_timer_window)
+        self.chat_window.confirm_answered.connect(self._handle_confirm_button)
 
         # 3. 后台服务（多倒计时、便签待办、全局热键）
         self.timer_service = TimerService(self.window)
         self.notes_service = NotesService()
+        self.notes_window = NotesWindow(
+            notes_service=self.notes_service,
+            timer_service=self.timer_service,
+            config=self.config,
+        )
+        self.notes_window.open_settings_requested.connect(lambda: self.open_settings_dialog(tab_index=4))
+        self.notes_window.open_timer_requested.connect(self.open_timer_window)
+
+        self.timer_window = TimerWindow(timer_service=self.timer_service)
+        self.quick_menu = PetQuickMenu(asset_manager=self.assets)
+        self.quick_menu.open_chat_window.connect(self.open_chat_window)
+        self.quick_menu.open_chat_bar.connect(self.open_chat_dialog)
+        self.quick_menu.open_notes.connect(self.open_notes_window)
+        self.quick_menu.open_timer.connect(self.open_timer_window)
+        self.quick_menu.start_region_screenshot.connect(self.start_region_screenshot)
+        self.quick_menu.run_quick_skill.connect(lambda n, a: self._on_skill_event(run_skill=n, run_args=a))
+        self.quick_menu.toggle_lock.connect(lambda locked: self._on_skill_event(set_lock=locked))
+        self.quick_menu.open_settings.connect(lambda: self.open_settings_dialog())
+        self.quick_menu.toggle_visible.connect(self.toggle_window)
+        self.quick_menu.request_quit.connect(self.quit)
+        self.window.context_menu_requested.connect(self._open_quick_menu)
+
+        self._shot_overlay: RegionCaptureOverlay | None = None
+        self._pinned_shots: list[PinnedScreenshotWidget] = []
+
         self.hotkey_service = HotkeyService(on_triggered=self.open_chat_dialog, parent=self.window)
 
         # 4. 技能工具箱
@@ -105,7 +147,9 @@ class PetApp:
         # 5. Agent 大脑
         self.llm = create_llm(self.config)
         self.llm_online = self._probe_llm_online()
-        self.agent = Agent(llm=self.llm, ctx=self.skill_ctx, config=self.config)
+        self.agent = Agent(llm=self.llm, ctx=self.skill_ctx, config=self.config, history_path=HISTORY_FILE)
+        self.chat_window.set_history(self.agent.display_history)
+        self.history_popup.set_history(self.agent.display_history)
 
         self._worker: AgentWorker | None = None
         self._is_thinking = False
@@ -149,6 +193,10 @@ class PetApp:
             on_toggle_visible=self.toggle_window,
             on_quit=self.quit,
             on_chat=self.open_chat_dialog,
+            on_chat_window=self.open_chat_window,
+            on_notes=self.open_notes_window,
+            on_timer=self.open_timer_window,
+            on_screenshot=self.start_region_screenshot,
             on_settings=self.open_settings_dialog,
             on_random_anim=lambda: self.play_named_animation("random"),
             on_campus_connect=lambda: self.connect_campus_async(silent_if_online=False),
@@ -175,14 +223,19 @@ class PetApp:
     def _update_ai_status_dot(self):
         if self._is_thinking:
             self.chat_bar.set_ai_status("thinking", "正在思考回复中…")
+            self.chat_window.set_ai_status("thinking", "正在思考回复中…")
             return
         if self.llm is None:
-            self.chat_bar.set_ai_status("offline", "当前模式：纯离线关键词规则")
+            msg = "纯离线关键词规则"
+            self.chat_bar.set_ai_status("offline", f"当前模式：{msg}")
+            self.chat_window.set_ai_status("offline", f"连续对话 · {msg}")
         elif self.llm_online:
             model_name = getattr(self.llm, "model", "")
             self.chat_bar.set_ai_status("online", f"大模型在线：{model_name}")
+            self.chat_window.set_ai_status("online", f"连续对话 · {model_name}")
         else:
             self.chat_bar.set_ai_status("offline", "大模型未连接，已自动降级为离线规则")
+            self.chat_window.set_ai_status("offline", "连续对话 · 已降级离线规则")
 
     def _apply_visual_settings(self, partial: dict):
         """即时应用外观、透明度、主题与置顶/锁定属性。"""
@@ -193,8 +246,18 @@ class PetApp:
             self.confirm_bubble.set_theme(tname)
             self.chat_bar.set_theme(tname)
             self.history_popup.set_theme(tname)
-            self.history_popup.set_history(self.agent.display_history if hasattr(self, "agent") else [])
+            self.chat_window.set_theme(tname)
+            self.notes_window.set_theme(tname)
+            self.timer_window.set_theme(tname)
+            self.quick_menu.set_theme(tname)
+            for ps in list(self._pinned_shots):
+                ps.set_theme(tname)
+            if hasattr(self, "agent"):
+                self.history_popup.set_history(self.agent.display_history)
+                self.chat_window.set_history(self.agent.display_history)
             self.tray.set_theme(tname)
+        if "pet_name" in partial:
+            self.chat_window.set_pet_name(str(partial["pet_name"] or "真白"))
         if "scale" in partial:
             self.window.set_scale(float(partial["scale"]))
             self._sync_popup_positions()
@@ -203,7 +266,9 @@ class PetApp:
         if "fps" in partial:
             self.window.set_fps_cap(int(partial["fps"]))
         if "always_on_top" in partial:
-            self.window.set_always_on_top(bool(partial["always_on_top"]))
+            top = bool(partial["always_on_top"])
+            self.window.set_always_on_top(top)
+            self.chat_window.set_always_on_top(top)
         if "lock_position" in partial:
             self.window.set_lock_position(bool(partial["lock_position"]))
 
@@ -227,6 +292,10 @@ class PetApp:
         bus.on(EVENT_TIMER_DONE, self._on_timer_done)
         bus.on(EVENT_SKILL_RESULT, self._on_skill_event)
         bus.on(EVENT_OPEN_CHAT, lambda **kw: self.open_chat_dialog())
+        bus.on(EVENT_OPEN_CHAT_WINDOW, lambda **kw: self.open_chat_window())
+        bus.on(EVENT_OPEN_NOTES, lambda **kw: self.open_notes_window())
+        bus.on(EVENT_OPEN_TIMER, lambda **kw: self.open_timer_window())
+        bus.on(EVENT_START_SCREENSHOT, lambda **kw: QTimer.singleShot(120, self.start_region_screenshot))
         bus.on(EVENT_TOGGLE_CHAT, lambda **kw: self.toggle_chat_dialog())
         bus.on(EVENT_OPEN_SETTINGS, lambda **kw: self.open_settings_dialog())
         bus.on(EVENT_PLAY_ANIMATION, lambda state="random", **kw: self.play_named_animation(state))
@@ -254,6 +323,7 @@ class PetApp:
 
     def _on_history_updated(self, **kw):
         self.history_popup.set_history(self.agent.display_history)
+        self.chat_window.set_history(self.agent.display_history)
 
     def _on_skill_event(self, text: str = "", **kw):
         if kw.get("run_skill") == "connect_campus_wifi":
@@ -348,6 +418,10 @@ class PetApp:
             self.confirm_bubble.hide()
             self.chat_bar.hide()
             self.history_popup.hide()
+            self.chat_window.hide()
+            self.notes_window.hide()
+            self.timer_window.hide()
+            self.quick_menu.hide()
             log.info("隐藏")
         else:
             self._restore_position()
@@ -373,31 +447,25 @@ class PetApp:
 
     def _position_bubble(self):
         bw = max(130, self.bubble.width())
-        bh = max(46, self.bubble.height())
         margin = max(24, int(self.window.width() * 0.16))
-        x = self.window.x() + self.window.width() - margin
-        y = self.window.y() + int(self.window.height() * 0.12)
-
         screen = self.window.screen().availableGeometry()
-        if x + bw > screen.right():
+        pet_cx = self.window.x() + self.window.width() // 2
+        if pet_cx > screen.center().x():
             x = self.window.x() - bw + margin
-            if x < screen.left():
-                x = screen.left() + 10
-        if y + bh + 12 > screen.bottom():
-            y = screen.bottom() - bh - 12
-
+        else:
+            x = self.window.x() + self.window.width() - margin
+        y = self.window.y() + int(self.window.height() * 0.12)
+        # 允许气泡随人物平滑超出屏幕边缘
         self.bubble.move(x, y)
 
     def _position_confirm_bubble(self):
-        cb_w = max(270, self.confirm_bubble.width())
+        cb_w = max(290, self.confirm_bubble.width())
         cb_h = max(124, self.confirm_bubble.height())
         screen = self.window.screen().availableGeometry()
 
         x = self.window.x() + (self.window.width() - cb_w) // 2
-        x = max(screen.left() + 8, min(x, screen.right() - cb_w - 8))
-
         y = self.window.y() - cb_h + 24
-        if y < screen.top() + 8:
+        if y + cb_h <= screen.top():
             y = self.window.y() + self.window.height() - 24
         self.confirm_bubble.move(x, y)
 
@@ -406,11 +474,10 @@ class PetApp:
         bar_h = self.chat_bar.height()
         screen = self.window.screen().availableGeometry()
 
+        # 允许输入条与人物一同越出屏幕边缘，不再硬卡屏边
         x = self.window.x() + (self.window.width() - bar_w) // 2
-        x = max(screen.left() + 8, min(x, screen.right() - bar_w - 8))
-
         y = self.window.y() + self.window.height() - 26
-        if y + bar_h > screen.bottom() - 8:
+        if y >= screen.bottom():
             y = self.window.y() - bar_h + 26
         self.chat_bar.move(x, y)
         if self.history_popup.isVisible():
@@ -421,10 +488,9 @@ class PetApp:
         ph = self.history_popup.height()
         screen = self.window.screen().availableGeometry()
 
-        x = self.chat_bar.x()
-        x = max(screen.left() + 8, min(x, screen.right() - pw - 8))
+        x = self.chat_bar.x() + (self.chat_bar.width() - pw) // 2
         y = self.chat_bar.y() - ph - 8
-        if y < screen.top() + 8:
+        if y + ph <= screen.top():
             y = self.chat_bar.y() + self.chat_bar.height() + 8
         self.history_popup.move(x, y)
 
@@ -447,6 +513,7 @@ class PetApp:
         time_text = f"{m} 分 {s} 秒" if m > 0 else f"{s} 秒"
         title = f"「{label}」" if label and label != "倒计时" else ""
         self._trigger_emotion("excited")
+        self.timer_window.refresh_ui()
         self.show_bubble(f"⏰ 叮叮当！{title}{time_text} 倒计时结束啦！", ms=6500)
         self.tray.notify("桌宠闹钟提醒", f"主人，{title}{time_text} 的倒计时已经到点咯！")
 
@@ -460,6 +527,81 @@ class PetApp:
             self._trigger_emotion("curious")
         self._position_chat_bar()
         self.chat_bar.open_bar()
+
+    def open_chat_window(self):
+        self.behavior.notify_activity()
+        self.chat_bar.hide()
+        self.history_popup.hide()
+        self.chat_window.set_history(self.agent.display_history)
+        self._update_ai_status_dot()
+        self.chat_window.open_window(self.window.frameGeometry())
+
+    def open_notes_window(self):
+        self.behavior.notify_activity()
+        self.notes_window.open_window(self.window.frameGeometry())
+
+    def open_timer_window(self):
+        self.behavior.notify_activity()
+        self.timer_window.open_window(self.window.character_global_rect())
+
+    def _open_quick_menu(self, global_pos):
+        self.behavior.notify_activity()
+        self.quick_menu.popup_at(
+            global_pos,
+            locked=bool(self.config.get("lock_position", False)),
+            anchor_rect=self.window.character_global_rect(),
+        )
+
+    def start_region_screenshot(self):
+        self.behavior.notify_activity()
+        self.quick_menu.hide()
+        QTimer.singleShot(140, self._launch_region_overlay)
+
+    def _launch_region_overlay(self):
+        if self._shot_overlay is not None:
+            self._shot_overlay.close()
+            self._shot_overlay = None
+        tname = str(self.config.get("theme", "snow_blue") or "snow_blue")
+        ov = RegionCaptureOverlay.capture_primary_screen(theme_name=tname)
+        if ov is None:
+            self.show_bubble("暂时无法获取屏幕画面，请重试~", ms=3000)
+            return
+        ov.completed.connect(self._on_region_shot_done)
+        ov.pin_requested.connect(self._on_pin_screenshot)
+        ov.destroyed.connect(lambda _=None: setattr(self, "_shot_overlay", None))
+        self._shot_overlay = ov
+        ov.show()
+        ov.raise_()
+        ov.activateWindow()
+
+    def _on_region_shot_done(self, msg: str):
+        self._shot_overlay = None
+        self._trigger_emotion("happy")
+        self.show_bubble(msg, ms=6500)
+
+    def _on_pin_screenshot(self, pm, global_pos):
+        self._shot_overlay = None
+        tname = str(self.config.get("theme", "snow_blue") or "snow_blue")
+        pin_w = PinnedScreenshotWidget(pm, theme_name=tname)
+        pin_w.closed_with_ref.connect(
+            lambda ref: self._pinned_shots.remove(ref) if ref in self._pinned_shots else None
+        )
+        pin_w.move(global_pos)
+        pin_w.show()
+        pin_w.raise_()
+        self._pinned_shots.append(pin_w)
+        self._trigger_emotion("smug")
+        self.show_bubble("📌 已把截图贴在桌面最前啦！（滚轮缩放 · 双击关闭）", ms=3800)
+
+    def _on_compact_to_window(self, draft: str = ""):
+        if draft:
+            self.chat_window.set_draft(draft)
+        self.open_chat_window()
+
+    def _on_expand_to_compact(self, draft: str = ""):
+        if draft:
+            self.chat_bar.edit.setText(draft)
+        self.open_chat_dialog()
 
     def toggle_chat_dialog(self):
         self.behavior.notify_activity()
@@ -489,6 +631,7 @@ class PetApp:
 
     def _start_worker(self, user_msg: str = "", confirm_approved: bool | None = None):
         self._is_thinking = True
+        self.chat_window.set_busy(True)
         self._update_ai_status_dot()
         self._emotion_reset_timer.stop()
         think_pool = [PetState.THINKING, PetState.THINKING_PONDER, PetState.THINKING_MUSE]
@@ -496,7 +639,8 @@ class PetApp:
         think_st = random.choice(candidates)
         self._last_thinking_state = think_st
         self.state.to(think_st)
-        self.show_bubble("正在思考并处理中…💭", ms=18000)
+        if not self.chat_window.isVisible():
+            self.show_bubble("正在思考并处理中…💭", ms=18000)
 
         worker = AgentWorker(
             self.agent,
@@ -513,37 +657,54 @@ class PetApp:
         self.behavior.notify_activity()
         self.history_popup.hide()
         if self._is_thinking:
-            self.show_bubble("等一下下嘛，我还在想刚才那个问题呢…💭", ms=2500)
+            if not self.chat_window.isVisible():
+                self.show_bubble("等一下下嘛，我还在想刚才那个问题呢…💭", ms=2500)
             return
         self._start_worker(user_msg=user_msg)
 
     def _on_agent_response(self, resp: AgentResponse):
+        self.chat_window.set_busy(False)
         self.history_popup.set_history(self.agent.display_history)
+        self.chat_window.set_history(self.agent.display_history)
+        if self._settings_dlg is not None and self._settings_dlg.isVisible():
+            self._settings_dlg.refresh_notes()
+
         if resp.pending_confirm:
             self._trigger_emotion("surprised")
             self.bubble.hide()
             p = resp.pending_confirm
-            self.confirm_bubble.ask(
-                p.get("prompt", resp.text),
-                lambda ok: self._handle_confirm_button(ok),
-                title=f"敏感操作确认 · {p.get('skill', '')}",
-            )
-            self._position_confirm_bubble()
+            title = f"敏感操作确认 · {p.get('skill', '')}"
+            if self.chat_window.isVisible():
+                self.chat_window.show_confirm(
+                    p.get("prompt", resp.text),
+                    title=title,
+                    on_answer=lambda ok: self._handle_confirm_button(ok),
+                )
+            else:
+                self.confirm_bubble.ask(
+                    p.get("prompt", resp.text),
+                    lambda ok: self._handle_confirm_button(ok),
+                    title=title,
+                )
+                self._position_confirm_bubble()
             return
 
         if resp.emotion:
             self._trigger_emotion(resp.emotion)
         else:
             self._return_to_idle_if_temp()
-        if resp.text:
+        if resp.text and not self.chat_window.isVisible():
             self.show_bubble(resp.text, ms=5500)
 
     def _handle_confirm_button(self, approved: bool):
+        self.chat_window.hide_confirm()
         if not approved:
             resp = self.agent.confirm_pending(False)
             self.history_popup.set_history(self.agent.display_history)
+            self.chat_window.set_history(self.agent.display_history)
             self._trigger_emotion(resp.emotion)
-            self.show_bubble(resp.text, ms=3500)
+            if not self.chat_window.isVisible():
+                self.show_bubble(resp.text, ms=3500)
             return
         if self._is_thinking:
             return
@@ -551,13 +712,16 @@ class PetApp:
 
     def _on_worker_finished(self):
         self._is_thinking = False
+        self.chat_window.set_busy(False)
         self._update_ai_status_dot()
         if self._worker is not None:
             self._worker.deleteLater()
             self._worker = None
 
-    def open_settings_dialog(self):
+    def open_settings_dialog(self, tab_index: int | None = None):
         if self._settings_dlg is not None and self._settings_dlg.isVisible():
+            if tab_index is not None:
+                self._settings_dlg.switch_tab(tab_index)
             self._settings_dlg.raise_()
             self._settings_dlg.activateWindow()
             return
@@ -569,6 +733,9 @@ class PetApp:
             agent=self.agent,
             on_live_preview=self._apply_visual_settings,
             on_applied=self.apply_settings,
+            on_open_chat=self.open_chat_window,
+            on_open_notes_window=self.open_notes_window,
+            initial_tab=tab_index if tab_index is not None else 0,
         )
         dlg.finished.connect(lambda _=0: setattr(self, "_settings_dlg", None))
         self._settings_dlg = dlg
@@ -585,6 +752,17 @@ class PetApp:
             self._trigger_emotion("excited")
             self.show_bubble(msg, ms=9500)
             self.tray.notify("真白 · 待办提醒", "；".join(it["content"] for it in due_items))
+            if self._settings_dlg is not None and self._settings_dlg.isVisible():
+                self._settings_dlg.refresh_notes()
+            if not self.confirm_bubble.isVisible() and self.agent._pending_dangerous_action is None:
+                self.confirm_bubble.ask(
+                    "；".join(it["content"] for it in due_items),
+                    lambda ok, items=list(due_items): self._handle_due_note_action(items, ok),
+                    title="待办到点提醒",
+                    ok_text="标记完成",
+                    cancel_text="10分钟后再提醒",
+                )
+                self._position_confirm_bubble()
 
         mins = int(self.config.get("todo_remind_minutes", 0) or 0)
         if mins > 0:
@@ -598,6 +776,23 @@ class PetApp:
                     self._trigger_emotion("curious")
                     self.show_bubble(summary, ms=7500)
                     self.tray.notify("真白 · 待办汇总", summary)
+
+    def _handle_due_note_action(self, items: list[dict], mark_done: bool):
+        for it in items:
+            nid = it.get("id")
+            if not nid:
+                continue
+            if mark_done:
+                self.notes_service.complete_note(nid)
+            else:
+                self.notes_service.snooze_note(nid, minutes=10)
+        if self._settings_dlg is not None and self._settings_dlg.isVisible():
+            self._settings_dlg.refresh_notes()
+        if mark_done:
+            self._trigger_emotion("happy")
+            self.show_bubble("✅ 已为你勾掉到点待办！", ms=2600)
+        else:
+            self.show_bubble("⏰ 好哒，10 分钟后再叫你一次~", ms=2800)
 
     def connect_campus_async(self, silent_if_online: bool = False):
         """后台发起 SNNU 校园网连接与认证。"""
@@ -675,5 +870,13 @@ class PetApp:
         self.confirm_bubble.close()
         self.history_popup.close()
         self.chat_bar.close()
+        self.chat_window.close()
+        self.notes_window.close()
+        self.timer_window.close()
+        self.quick_menu.close()
+        if self._shot_overlay is not None:
+            self._shot_overlay.close()
+        for ps in list(self._pinned_shots):
+            ps.close()
         self.window.close()
         QApplication.quit()

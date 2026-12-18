@@ -62,6 +62,7 @@ class TimerService(QObject):
                 "label": label or "倒计时",
                 "total": secs,
                 "left": secs,
+                "paused": False,
             }
             self._primary_id = "default"
         if QThread.currentThread() is self.thread():
@@ -83,6 +84,7 @@ class TimerService(QObject):
                 "label": clean_label,
                 "total": secs,
                 "left": secs,
+                "paused": False,
             }
             if self._primary_id is None or self._primary_id not in self._timers:
                 self._primary_id = timer_id
@@ -103,6 +105,7 @@ class TimerService(QObject):
                     "label": label,
                     "total": max(1, int(seconds)),
                     "left": max(1, int(seconds)),
+                    "paused": False,
                 }
             if self._primary_id is None:
                 self._primary_id = timer_id
@@ -114,6 +117,27 @@ class TimerService(QObject):
         """返回当前所有运行中的倒计时快照列表。"""
         with self._lock:
             return [dict(item) for item in self._timers.values()]
+
+    def toggle_pause(self, timer_id: Optional[str] = None) -> Optional[bool]:
+        """暂停或恢复指定（或主）倒计时，返回新的 paused 状态。"""
+        with self._lock:
+            tid = timer_id or self._primary_id or next(iter(self._timers), None)
+            if not tid or tid not in self._timers:
+                return None
+            new_val = not bool(self._timers[tid].get("paused", False))
+            self._timers[tid]["paused"] = new_val
+            return new_val
+
+    def add_seconds(self, timer_id: Optional[str] = None, delta_seconds: int = 300) -> Optional[dict]:
+        """为运行中的倒计时快捷续时（例如 +5 分钟）。"""
+        with self._lock:
+            tid = timer_id or self._primary_id or next(iter(self._timers), None)
+            if not tid or tid not in self._timers:
+                return None
+            delta = max(1, int(delta_seconds))
+            self._timers[tid]["left"] += delta
+            self._timers[tid]["total"] += delta
+            return dict(self._timers[tid])
 
     def cancel_timer(self, timer_id: Optional[str] = None) -> bool:
         """取消指定 timer_id；传入 None 时取消全部。"""
@@ -159,6 +183,8 @@ class TimerService(QObject):
         primary_snap: Optional[dict] = None
         with self._lock:
             for tid, item in list(self._timers.items()):
+                if item.get("paused"):
+                    continue
                 item["left"] -= 1
                 if item["left"] <= 0:
                     done_items.append(dict(item))

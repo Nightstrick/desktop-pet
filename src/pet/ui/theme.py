@@ -80,6 +80,37 @@ THEMES: dict[str, dict] = {
         "confirm_rgba": (255, 253, 245, 250),
         "is_dark": False,
     },
+    "starlight": {
+        "name": "星穹夜语",
+        "desc": "深邃星夜侧栏 · 温润米白纸感",
+        "bg": "#FAF7F2",
+        "sidebar": "#242942",
+        "card": "#FFFFFF",
+        "card_alt": "#F2ECE6",
+        "border": "#E5DDD5",
+        "accent": "#5B7CFA",
+        "accent_hover": "#4667E8",
+        "accent_soft": "#EAEFFF",
+        "text": "#2C2836",
+        "text_muted": "#746B7A",
+        "switch_off": "#D1C8C0",
+        "warn_bg": "#FFFDF5",
+        "warn_border": "#D97706",
+        "warn_text": "#92400E",
+        "warn_soft": "#FEF3C7",
+        "danger": "#DC2626",
+        "success": "#059669",
+        "bubble_rgba": (255, 252, 247, 248),
+        "bubble_border_rgba": (222, 212, 204, 242),
+        "confirm_rgba": (255, 252, 242, 250),
+        "sidebar_text": "#F7F2EA",
+        "sidebar_muted": "#B9C0D9",
+        "sidebar_active_bg": "#363E63",
+        "sidebar_hover_bg": "#2E3557",
+        "sidebar_active_text": "#FFE7C2",
+        "header_grad": ("#232A45", "#3C4C78"),
+        "is_dark": False,
+    },
 }
 
 
@@ -295,6 +326,11 @@ def build_menu_qss(theme: dict) -> str:
 
 
 def build_dialog_qss(t: dict) -> str:
+    sb_text = t.get("sidebar_text", t["text"])
+    sb_muted = t.get("sidebar_muted", t["text_muted"])
+    sb_active_bg = t.get("sidebar_active_bg", t["accent_soft"])
+    sb_hover_bg = t.get("sidebar_hover_bg", t["card_alt"])
+    sb_active_text = t.get("sidebar_active_text", t["accent"])
     return f"""
     QDialog, QWidget#SettingsRoot, QStackedWidget, QScrollArea, QScrollArea > QWidget > QWidget, QWidget#ScrollPage {{
         background-color: {t['bg']};
@@ -306,6 +342,12 @@ def build_dialog_qss(t: dict) -> str:
     QWidget#Sidebar {{
         background-color: {t['sidebar']};
         border-right: 1px solid {t['border']};
+    }}
+    QWidget#Sidebar QLabel {{
+        color: {sb_text};
+    }}
+    QWidget#Sidebar QLabel.Muted {{
+        color: {sb_muted};
     }}
     QFrame#FooterBar {{
         background-color: {t['bg']};
@@ -351,16 +393,16 @@ def build_dialog_qss(t: dict) -> str:
         border: none;
         border-radius: 7px;
         background: transparent;
-        color: {t['text_muted']};
+        color: {sb_muted};
         font-size: 10.5pt;
     }}
     QPushButton.NavBtn:hover {{
-        background-color: {t['card_alt']};
-        color: {t['text']};
+        background-color: {sb_hover_bg};
+        color: {sb_text};
     }}
     QPushButton.NavBtn[active="true"] {{
-        background-color: {t['accent_soft']};
-        color: {t['accent']};
+        background-color: {sb_active_bg};
+        color: {sb_active_text};
         font-weight: bold;
     }}
     QPushButton.PrimaryBtn {{
@@ -399,23 +441,42 @@ def build_dialog_qss(t: dict) -> str:
         border-color: {t['accent']};
         color: {t['accent']};
     }}
-    QLineEdit, QComboBox, QTextEdit {{
+    QLineEdit, QComboBox, QTextEdit, QDateEdit, QTimeEdit, QSpinBox {{
         background-color: {t['bg']};
         color: {t['text']};
         border: 1px solid {t['border']};
-        border-radius: 7px;
+        border-radius: 8px;
         padding: 6px 10px;
         font-size: 10pt;
         selection-background-color: {t['accent']};
     }}
-    QLineEdit:focus, QComboBox:focus, QTextEdit:focus {{
+    QLineEdit:focus, QComboBox:focus, QTextEdit:focus, QDateEdit:focus, QTimeEdit:focus, QSpinBox:focus {{
         border: 1.5px solid {t['accent']};
+    }}
+    QComboBox {{
+        padding-right: 26px;
+    }}
+    QComboBox::drop-down, QDateEdit::drop-down {{
+        subcontrol-origin: padding;
+        subcontrol-position: top right;
+        width: 24px;
+        border: none;
+        background: transparent;
+    }}
+    QDateEdit::up-button, QDateEdit::down-button, QTimeEdit::up-button, QTimeEdit::down-button, QSpinBox::up-button, QSpinBox::down-button {{
+        width: 18px;
+        border: none;
+        background: transparent;
     }}
     QComboBox QAbstractItemView {{
         background-color: {t['card']};
         color: {t['text']};
         border: 1px solid {t['border']};
+        border-radius: 8px;
+        padding: 4px;
         selection-background-color: {t['accent_soft']};
+        selection-color: {t['text']};
+        outline: none;
     }}
     QSlider::groove:horizontal {{
         height: 4px;

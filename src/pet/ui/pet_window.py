@@ -2,8 +2,8 @@
 from pathlib import Path
 import time
 
-from PySide6.QtCore import Qt, QPoint, QTimer
-from PySide6.QtGui import QColor, QPainter, QPixmap
+from PySide6.QtCore import Qt, QPoint, QRect, QTimer, SIGNAL, Signal
+from PySide6.QtGui import QColor, QPainter, QPixmap, QRegion
 from PySide6.QtWidgets import QApplication, QMenu, QWidget
 
 from pet.core import constants as C
@@ -16,6 +16,8 @@ from pet.core.event_bus import (
     EVENT_DRAG_START,
     EVENT_MOVED,
     EVENT_OPEN_CHAT,
+    EVENT_OPEN_CHAT_WINDOW,
+    EVENT_OPEN_NOTES,
     EVENT_OPEN_SETTINGS,
     EVENT_PLAY_ANIMATION,
     EVENT_REQUEST_QUIT,
@@ -29,6 +31,8 @@ from pet.ui.theme import build_menu_qss, get_theme
 
 class PetWindow(QWidget):
     """永远置顶、无边框、透明背景、真实时间轴驱动动画的桌宠主窗口。"""
+
+    context_menu_requested = Signal(QPoint)
 
     def __init__(self, fps: int = C.DEFAULT_FPS):
         super().__init__()
@@ -193,6 +197,41 @@ class PetWindow(QWidget):
         alpha = pm.toImage().pixelColor(fx, fy).alpha()
         return alpha >= C.OPAQUE_ALPHA_THRESHOLD
 
+    def character_global_rect(self) -> QRect:
+        """返回角色当前可见（非透明）像素在全局屏幕上的紧凑外接矩形，用于防止浮盘/弹窗遮挡人物。"""
+        fg = self.frameGeometry()
+        if not self.frames:
+            return fg
+        pm = self.frames[self._idx]
+        if pm.isNull():
+            return fg
+        cache_key = (pm.cacheKey(), self._flipped, self.width(), self.height())
+        if (
+            getattr(self, "_char_rect_cache_key", None) == cache_key
+            and getattr(self, "_char_rect_local", None) is not None
+        ):
+            loc = self._char_rect_local
+            return QRect(fg.left() + loc.left(), fg.top() + loc.top(), loc.width(), loc.height())
+
+        mask_rect = QRegion(pm.mask()).boundingRect()
+        if mask_rect.isEmpty():
+            return fg
+        pw, ph = max(1, pm.width()), max(1, pm.height())
+        min_x = mask_rect.left()
+        max_x = mask_rect.right()
+        if self._flipped:
+            min_x, max_x = pw - 1 - max_x, pw - 1 - min_x
+        sx = self.width() / pw
+        sy = self.height() / ph
+        lx = int(min_x * sx)
+        ly = int(mask_rect.top() * sy)
+        lw = max(24, int((max_x - min_x + 1) * sx))
+        lh = max(24, int(mask_rect.height() * sy))
+        loc = QRect(lx, ly, lw, lh)
+        self._char_rect_cache_key = cache_key
+        self._char_rect_local = loc
+        return QRect(fg.left() + lx, fg.top() + ly, lw, lh)
+
     def paintEvent(self, event):
         painter = QPainter(self)
         if self.frames:
@@ -255,44 +294,23 @@ class PetWindow(QWidget):
             event.accept()
 
     def contextMenuEvent(self, event):
+        if self.receivers(SIGNAL("context_menu_requested(QPoint)")) > 0:
+            self.context_menu_requested.emit(event.globalPos())
+            event.accept()
+            return
+
         theme = get_theme(self._theme_name)
         menu = QMenu(self)
         menu.setStyleSheet(build_menu_qss(theme))
 
-        act_chat = menu.addAction("对话")
+        act_chat_win = menu.addAction("连续对话窗口")
+        act_chat_win.triggered.connect(lambda: bus.emit(EVENT_OPEN_CHAT_WINDOW))
+
+        act_chat = menu.addAction("快捷输入条")
         act_chat.triggered.connect(lambda: bus.emit(EVENT_OPEN_CHAT))
 
-        anim_menu = menu.addMenu("动作演示")
-        act_rand = anim_menu.addAction("随机演一个")
-        act_rand.triggered.connect(lambda: bus.emit(EVENT_PLAY_ANIMATION, state="random"))
-        anim_menu.addSeparator()
-        featured = [
-            PetState.WAVE, PetState.HAPPY, PetState.SHY, PetState.EXCITED,
-            PetState.SMUG, PetState.PEEKABOO, PetState.EAT, PetState.DRINK_TEA,
-            PetState.READ_BOOK, PetState.CODING, PetState.MUSIC, PetState.STRETCH,
-            PetState.SLEEPY, PetState.ANGRY,
-        ]
-        for st in featured:
-            meta = STATE_META[st]
-            act = anim_menu.addAction(meta["label"])
-            act.triggered.connect(lambda _=False, s=st.value: bus.emit(EVENT_PLAY_ANIMATION, state=s))
-
-        tool_menu = menu.addMenu("快捷工具")
-        quick_items = [
-            ("连接校园网", "connect_campus_wifi", {}),
-            ("电脑状态", "system_status", {}),
-            ("屏幕截图", "take_screenshot", {}),
-            ("查看待办", "list_notes", {"include_done": False}),
-            ("5 分钟计时", "set_timer", {"seconds": 300, "label": "小憩番茄"}),
-            ("显示桌面", "show_desktop", {}),
-        ]
-        for label, sk_name, sk_args in quick_items:
-            qa = tool_menu.addAction(label)
-            qa.triggered.connect(
-                lambda _=False, n=sk_name, a=sk_args: bus.emit(
-                    EVENT_SKILL_RESULT, run_skill=n, run_args=a
-                )
-            )
+        act_notes = menu.addAction("日历与便签")
+        act_notes.triggered.connect(lambda: bus.emit(EVENT_OPEN_NOTES))
 
         menu.addSeparator()
         act_lock = menu.addAction("锁定位置")

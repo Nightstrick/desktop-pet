@@ -23,6 +23,7 @@ RES_ROOT = resource_root()
 ASSETS = RES_ROOT / "assets"
 SPRITES = ASSETS / "sprites"
 THUMBS = ASSETS / "thumbs"
+UI_ASSETS = ASSETS / "ui"
 AUDIO = ASSETS / "audio"
 MANIFEST = ASSETS / "animations.json"
 CONFIG = ROOT / "pet_config.json"

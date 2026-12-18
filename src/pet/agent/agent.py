@@ -1,13 +1,16 @@
 """Agent 大脑总管 —— 多人设切换、多步工具调用与结果总结、安全确认、情绪联动与离线兜底。"""
 from dataclasses import dataclass
 import datetime
+import json
+from pathlib import Path
 import re
 from typing import Any, Dict, Optional, Tuple
 
 from pet.agent.memory import Memory
 from pet.agent.parser import parse_tool_call, strip_think_tags
 from pet.core.event_bus import bus, EVENT_CHAT_HISTORY_UPDATED
-from pet.core.logging import log
+from pet.core.logging import log, log_swallowed
+from pet.services.notes_service import parse_natural_reminder
 from pet.skills.base import REGISTRY, execute, skill_list_text
 
 
@@ -240,7 +243,14 @@ def _infer_emotion_from_text(reply: str, default: str = "speaking") -> str:
 class Agent:
     """桌宠的核心大脑。"""
 
-    def __init__(self, llm=None, ctx: Dict[str, Any] = None, max_turns: int = 12, config=None):
+    def __init__(
+        self,
+        llm=None,
+        ctx: Dict[str, Any] = None,
+        max_turns: int = 12,
+        config=None,
+        history_path: Optional[Path] = None,
+    ):
         self.llm = llm
         self.ctx = ctx or {}
         self.config = config or (self.ctx.get("config") if isinstance(self.ctx, dict) else None)
@@ -248,8 +258,10 @@ class Agent:
         if self.config and hasattr(self.config, "get"):
             turns = int(self.config.get("memory_turns", max_turns) or max_turns)
         self.memory = Memory(max_turns=max(2, turns))
+        self.history_path: Optional[Path] = Path(history_path) if history_path is not None else None
         self.display_history: list[dict[str, str]] = []
         self._pending_dangerous_action: Optional[Tuple[str, dict]] = None
+        self._load_persisted_history()
 
     def apply_config(self, llm, config):
         """热重载配置、模型客户端与记忆窗口大小。"""
@@ -259,20 +271,60 @@ class Agent:
             turns = max(2, int(config.get("memory_turns", 12) or 12))
             self.memory.max_turns = turns
 
+    def _load_persisted_history(self):
+        if self.history_path is None or not self.history_path.exists():
+            return
+        try:
+            raw = json.loads(self.history_path.read_text(encoding="utf-8"))
+            if not isinstance(raw, list):
+                return
+            cleaned = [x for x in raw if isinstance(x, dict) and x.get("role") in ("user", "assistant")][-100:]
+            self.display_history = cleaned
+            for msg in cleaned[-(self.memory.max_turns * 2) :]:
+                self.memory.add(msg["role"], str(msg.get("text", "")))
+        except Exception as exc:
+            log_swallowed("agent.load_history", exc)
+
+    def _save_persisted_history(self):
+        if self.history_path is None:
+            return
+        try:
+            self.history_path.parent.mkdir(parents=True, exist_ok=True)
+            self.history_path.write_text(
+                json.dumps(self.display_history[-100:], ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+        except Exception as exc:
+            log_swallowed("agent.save_history", exc)
+
     def clear_history(self):
         self.memory.clear()
         self.display_history.clear()
         self._pending_dangerous_action = None
+        if self.history_path is not None:
+            try:
+                if self.history_path.exists():
+                    self.history_path.write_text("[]", encoding="utf-8")
+            except Exception as exc:
+                log_swallowed("agent.clear_history", exc)
         bus.emit(EVENT_CHAT_HISTORY_UPDATED)
 
-    def _record_turn(self, user_text: str, assistant_text: str):
+    def _record_turn(self, user_text: str, assistant_text: str, emotion: str = "speaking"):
         self.memory.add("user", user_text)
         self.memory.add("assistant", assistant_text)
         now_str = datetime.datetime.now().strftime("%H:%M")
         self.display_history.append({"role": "user", "text": user_text, "time": now_str})
-        self.display_history.append({"role": "assistant", "text": assistant_text, "time": now_str})
-        if len(self.display_history) > 80:
-            self.display_history = self.display_history[-80:]
+        self.display_history.append(
+            {
+                "role": "assistant",
+                "text": assistant_text,
+                "time": now_str,
+                "emotion": emotion or "speaking",
+            }
+        )
+        if len(self.display_history) > 100:
+            self.display_history = self.display_history[-100:]
+        self._save_persisted_history()
 
     def _format_confirm_payload(self, tool_name: str, tool_args: dict, desc: str) -> dict:
         arg_preview = ""
@@ -303,8 +355,9 @@ class Agent:
 
         res = execute(tool_name, tool_args, ctx=self.ctx, confirmed=True)
         final_text = self._maybe_summarize_result(tool_name, res)
-        self._record_turn("（点击确认）", final_text)
-        return AgentResponse(text=final_text, emotion=res.emotion or "happy")
+        emo = res.emotion or "happy"
+        self._record_turn("（点击确认）", final_text, emotion=emo)
+        return AgentResponse(text=final_text, emotion=emo)
 
     def _check_dangerous_confirm(self, text: str) -> Optional[AgentResponse]:
         if not self._pending_dangerous_action:
@@ -356,14 +409,15 @@ class Agent:
 
         confirm_resp = self._check_dangerous_confirm(user_input)
         if confirm_resp is not None:
-            self._record_turn(user_input, confirm_resp.text)
+            self._record_turn(user_input, confirm_resp.text, emotion=confirm_resp.emotion)
             return confirm_resp
 
         custom_key = _match_custom_app_shortcut(user_input, self.config)
         if custom_key is not None:
             res = execute("open_app", {"name": custom_key}, ctx=self.ctx)
-            self._record_turn(user_input, res.message)
-            return AgentResponse(text=res.message, emotion=res.emotion or "happy")
+            emo = res.emotion or "happy"
+            self._record_turn(user_input, res.message, emotion=emo)
+            return AgentResponse(text=res.message, emotion=emo)
 
         raw_llm_reply = None
         if self.llm is not None:
@@ -375,33 +429,34 @@ class Agent:
 
         if raw_llm_reply is None:
             resp = self._fallback_rule_engine_rich(user_input)
-            self._record_turn(user_input, resp.text)
+            self._record_turn(user_input, resp.text, emotion=resp.emotion)
             return resp
 
         cleaned_reply = strip_think_tags(raw_llm_reply)
         if not cleaned_reply:
             resp = self._fallback_rule_engine_rich(user_input)
-            self._record_turn(user_input, resp.text)
+            self._record_turn(user_input, resp.text, emotion=resp.emotion)
             return resp
 
         tool_name, tool_args = parse_tool_call(cleaned_reply, list(REGISTRY.keys()))
 
         if not tool_name or tool_name not in REGISTRY:
             emo = _infer_emotion_from_text(cleaned_reply, default="speaking")
-            self._record_turn(user_input, cleaned_reply)
+            self._record_turn(user_input, cleaned_reply, emotion=emo)
             return AgentResponse(text=cleaned_reply, emotion=emo)
 
         skill_obj = REGISTRY[tool_name]
         if skill_obj and skill_obj.dangerous:
             self._pending_dangerous_action = (tool_name, tool_args)
             payload = self._format_confirm_payload(tool_name, tool_args, skill_obj.description)
-            self._record_turn(user_input, payload["prompt"])
+            self._record_turn(user_input, payload["prompt"], emotion="surprised")
             return AgentResponse(text=payload["prompt"], emotion="surprised", pending_confirm=payload)
 
         res = execute(tool_name, tool_args, ctx=self.ctx)
         final_text = self._maybe_summarize_result(tool_name, res, user_input=user_input)
-        self._record_turn(user_input, final_text)
-        return AgentResponse(text=final_text, emotion=res.emotion or "happy")
+        emo = res.emotion or "happy"
+        self._record_turn(user_input, final_text, emotion=emo)
+        return AgentResponse(text=final_text, emotion=emo)
 
     def handle(self, text: str) -> str:
         """兼容老接口：返回纯字符串回复。"""
@@ -424,6 +479,22 @@ class Agent:
             act = "cancel" if re.search(r"取消|停止|清空|关掉", text) else "list"
             res = execute("manage_timers", {"action": act}, ctx=self.ctx)
             return AgentResponse(text=res.message, emotion=res.emotion)
+
+        # 1.5 自然语言日程提醒（优先级高于倒计时；倒计时/番茄钟词样留给 timer）
+        if not re.search(r"倒计时|计时|闹钟|番茄", text):
+            rem_info = parse_natural_reminder(text)
+            if rem_info is not None:
+                res = execute(
+                    "add_note",
+                    {
+                        "content": rem_info["content"],
+                        "kind": "schedule",
+                        "remind_at": rem_info["remind_at"],
+                        "repeat": rem_info["repeat"],
+                    },
+                    ctx=self.ctx,
+                )
+                return AgentResponse(text=res.message, emotion=res.emotion)
 
         # 2. 新建倒计时
         duration_secs = _parse_duration_seconds(text)
@@ -453,7 +524,10 @@ class Agent:
             payload = self._format_confirm_payload("system_power", {"action": act}, desc)
             return AgentResponse(text=payload["prompt"], emotion="surprised", pending_confirm=payload)
 
-        # 5. 截屏
+        # 5. 截屏（区域框选 vs 全屏快捷）
+        if re.search(r"区域截|框选截|自由截|贴图截", text):
+            res = execute("take_screenshot", {"mode": "region"}, ctx=self.ctx)
+            return AgentResponse(text=res.message, emotion=res.emotion)
         if re.search(r"截屏|截图|拍个照", text):
             res = execute("take_screenshot", {}, ctx=self.ctx)
             return AgentResponse(text=res.message, emotion=res.emotion)
@@ -468,15 +542,20 @@ class Agent:
             return AgentResponse(text=res.message, emotion=res.emotion)
 
         # 7. 待办与便签
-        m_done = re.search(r"(?:完成|划掉|搞定)(?:第)?\s*(\d+)\s*(?:号|条)?待办|完成待办\s*(.+)", text)
+        m_done = re.search(r"(?:完成|划掉|搞定)(?:第)?\s*(\d+)\s*(?:号|条)?(?:待办|便签|日程)|完成(?:待办|日程)\s*(.+)", text)
         if m_done:
             target = m_done.group(1) or m_done.group(2)
             res = execute("complete_note", {"target": target}, ctx=self.ctx)
             return AgentResponse(text=res.message, emotion=res.emotion)
-        if re.search(r"(?:查看|列出|有哪些|我的).*(?:待办|便签|备忘)", text) or text.strip() in ("待办", "便签"):
+        m_del_note = re.search(r"(?:删除|删掉|移除)(?:第)?\s*(\d+)\s*(?:号|条)?(?:待办|便签|日程)|(?:删除|删掉|移除)(?:待办|便签|日程)\s*[:：]?\s*(.+)", text)
+        if m_del_note:
+            target = m_del_note.group(1) or m_del_note.group(2)
+            res = execute("delete_note", {"target": target}, ctx=self.ctx)
+            return AgentResponse(text=res.message, emotion=res.emotion)
+        if re.search(r"(?:查看|列出|有哪些|我的).*(?:待办|便签|备忘|日程)", text) or text.strip() in ("待办", "便签", "日程", "今日待办"):
             res = execute("list_notes", {"include_done": False}, ctx=self.ctx)
             return AgentResponse(text=res.message, emotion=res.emotion)
-        m_note = re.search(r"(?:记一下|添加待办|记个待办|记便签|提醒事项|备忘)\s*[:：]?\s*(.+)$", text)
+        m_note = re.search(r"(?:记一下|添加待办|记个待办|记便签|添加日程|提醒事项|备忘)\s*[:：]?\s*(.+)$", text)
         if m_note:
             res = execute("add_note", {"content": m_note.group(1)}, ctx=self.ctx)
             return AgentResponse(text=res.message, emotion=res.emotion)

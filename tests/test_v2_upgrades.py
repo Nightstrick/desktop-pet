@@ -797,6 +797,412 @@ class TestV21SearchLinksParserAndSensing(unittest.TestCase):
         self.assertEqual(t_name, "search_files")
         self.assertEqual(t_args, {"keyword": "反重力", "scope": "desktop"})
 
+    def test_notes_natural_language_repeat_snooze_pin_calendar(self):
+        import datetime
+        from pet.services.notes_service import parse_natural_reminder
+
+        ref = datetime.datetime(2026, 12, 14, 10, 0)  # Monday
+        self.assertEqual(parse_remind_time("半小时后", now=ref), "2026-12-14 10:30")
+        self.assertEqual(parse_remind_time("明天上午九点半", now=ref), "2026-12-15 09:30")
+        self.assertEqual(parse_remind_time("每天8点半", now=ref), "2026-12-15 08:30")
+        self.assertEqual(parse_remind_time("每周五下午2点", now=ref), "2026-12-18 14:00")
+
+        r1 = parse_natural_reminder("明天上午九点半提醒我交实验报告", now=ref)
+        self.assertEqual(r1, {"content": "交实验报告", "remind_at": "2026-12-15 09:30", "repeat": "once"})
+        r2 = parse_natural_reminder("每天8点半背单词", now=ref)
+        self.assertEqual(r2, {"content": "背单词", "remind_at": "2026-12-15 08:30", "repeat": "daily"})
+        r3 = parse_natural_reminder("每周五下午2点开组会", now=ref)
+        self.assertEqual(r3, {"content": "开组会", "remind_at": "2026-12-18 14:00", "repeat": "weekly"})
+        r4 = parse_natural_reminder("半小时后提醒我收衣服", now=ref)
+        self.assertEqual(r4, {"content": "收衣服", "remind_at": "2026-12-14 10:30", "repeat": "once"})
+
+        with tempfile.TemporaryDirectory() as td:
+            ns = NotesService(Path(td) / "notes.json")
+            it_daily = ns.add_note("背单词", kind="schedule", remind_at="2026-12-14 08:30", repeat="daily", tag="学习")
+            it_pin = ns.add_note("重要汇报", kind="todo", remind_at="2026-12-16 14:00", tag="工作", pinned=True)
+
+            # 置顶排第一
+            listed = ns.list_notes()
+            self.assertEqual(listed[0]["id"], it_pin["id"])
+            # 筛选与搜索
+            self.assertEqual(len(ns.list_notes(kind="schedule")), 1)
+            self.assertEqual(len(ns.list_notes(query="工作")), 1)
+            self.assertEqual(len(ns.list_notes(day="2026-12-18")), 1)  # daily 覆盖后续日期
+            self.assertIn("2026-12-18", ns.dates_with_items(2026, 12))
+
+            # daily 提醒触发后自动顺延到下一天且不置 reminded=True
+            due = ns.pop_due_reminders(now=datetime.datetime(2026, 12, 14, 9, 0))
+            self.assertEqual([x["id"] for x in due], [it_daily["id"]])
+            refreshed = ns.list_notes(kind="schedule")[0]
+            self.assertEqual(refreshed["remind_at"], "2026-12-15 08:30")
+            self.assertFalse(refreshed["reminded"])
+
+            # 推迟 10 分钟 + 编辑 + 删除技能
+            snz = ns.snooze_note(it_pin["id"], minutes=10, now=ref)
+            self.assertEqual(snz["remind_at"], "2026-12-14 10:10")
+            upd = ns.update_note(it_pin["id"], content="重要季度汇报", tag="核心")
+            self.assertEqual(upd["content"], "重要季度汇报")
+            self.assertEqual(ns.upcoming_reminders(limit=2)[0]["id"], it_pin["id"])
+
+            r_del = execute("delete_note", {"target": "季度汇报"}, ctx={"notes": ns})
+            self.assertTrue(r_del.ok)
+            self.assertEqual(len(ns.list_notes(kind="todo")), 0)
+
+    def test_agent_history_persistence_and_l0_natural_reminders(self):
+        with tempfile.TemporaryDirectory() as td:
+            hp = Path(td) / "pet_history.json"
+            ns = NotesService(Path(td) / "pet_notes.json")
+            ag = Agent(llm=None, ctx={"notes": ns}, history_path=hp)
+
+            resp_rem = ag.handle_rich("明天上午9点半提醒我交实验报告")
+            self.assertIn("交实验报告", resp_rem.text)
+            self.assertEqual(len(ns.list_notes(kind="schedule")), 1)
+
+            # 倒计时词样仍归 TimerService，不被日程吞掉
+            with patch("pet.skills.base.execute") as _:
+                pass
+            _ensure_qapp()
+            ts = TimerService()
+            ag_t = Agent(llm=None, ctx={"notes": ns, "timer": ts}, history_path=hp)
+            r_timer = ag_t.handle("定一个5分钟倒计时")
+            self.assertIn("5", r_timer)
+            ts.cancel()
+
+            # 历史记录持久化重载
+            ag_reloaded = Agent(llm=None, ctx={"notes": ns}, history_path=hp)
+            self.assertGreaterEqual(len(ag_reloaded.display_history), 4)
+            self.assertGreaterEqual(len(ag_reloaded.memory), 4)
+
+            ag_reloaded.clear_history()
+            self.assertEqual(ag_reloaded.display_history, [])
+            self.assertEqual(json.loads(hp.read_text(encoding="utf-8")), [])
+
+    def test_chat_window_themes_and_offscreen_dialog_positioning(self):
+        from pet.app import PetApp
+        from pet.ui.chat_window import ChatWindow
+        from pet.ui.note_editor import MiniCalendarWidget, NoteEditDialog
+        from pet.ui.theme import THEMES
+
+        _ensure_qapp()
+        self.assertIn("starlight", THEMES)
+
+        am = AssetManager(max_cached_clips=2)
+        am.preload(["idle"])
+
+        # 1) ChatWindow 连续对话窗口、4 套主题、草稿互切与内联确认条
+        cw = ChatWindow(asset_manager=am)
+        for tk in THEMES:
+            cw.set_theme(tk)
+        cw.set_history(
+            [
+                {"role": "user", "text": "帮我找文件", "time": "12:00"},
+                {"role": "assistant", "text": "找到啦 [[petpath:C:\\Windows\\System32|System32]]", "time": "12:01", "emotion": "happy"},
+            ]
+        )
+        cw.set_busy(True)
+        cw.set_busy(False)
+        cw.set_draft("继续追问一下")
+        self.assertEqual(cw.get_draft(), "继续追问一下")
+
+        compact_drafts = []
+        cw.compact_requested.connect(compact_drafts.append)
+        cw._request_compact()
+        self.assertEqual(compact_drafts, ["继续追问一下"])
+
+        confirm_results = []
+        cw.show_confirm("确定锁屏？", on_answer=confirm_results.append)
+        self.assertFalse(cw.confirm_bar.isHidden())
+        cw.btn_confirm_ok.click()
+        self.assertEqual(confirm_results, [True])
+        self.assertTrue(cw.confirm_bar.isHidden())
+        cw.close()
+
+        # 2) ChatInputBar 展开携带草稿信号
+        bar = ChatInputBar()
+        expanded = []
+        bar.expand_requested.connect(expanded.append)
+        bar.edit.setText("草稿带入窗口")
+        bar._request_expand()
+        self.assertEqual(expanded, ["草稿带入窗口"])
+        bar.close()
+
+        # 3) 对话框允许超出屏幕边缘定位（不再硬 clamp 回屏内）
+        pw = PetWindow()
+        pw.resize(360, 360)
+        bb = Bubble()
+        cb = ConfirmBubble()
+        hp = ChatHistoryPopup()
+        bar2 = ChatInputBar()
+
+        class _DummyPosHost:
+            window = pw
+            bubble = bb
+            confirm_bubble = cb
+            chat_bar = bar2
+            history_popup = hp
+
+            def _position_history_popup(self_inner):
+                PetApp._position_history_popup(self_inner)
+
+        host = _DummyPosHost()
+        screen = pw.screen().availableGeometry()
+        pw.move(screen.left() - 220, screen.top() + 120)
+        PetApp._position_chat_bar(host)
+        PetApp._position_confirm_bubble(host)
+        self.assertLess(bar2.x(), screen.left())
+        self.assertLess(cb.x(), screen.left())
+
+        # 人物几乎完全超出底边时气泡不再被硬夹回 screen.bottom()
+        pw.move(screen.left() + 80, screen.bottom() - 40)
+        bb.resize(220, 90)
+        PetApp._position_bubble(host)
+        self.assertGreater(bb.y() + bb.height(), screen.bottom())
+
+        pw.close()
+        bb.close()
+        cb.close()
+        hp.close()
+        bar2.close()
+
+        # 4) SettingsDialog 日历页 + MiniCalendarWidget + NoteEditDialog + starlight 主题
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Config(Path(td) / "cfg.json")
+            cfg.set("theme", "starlight")
+            ns = NotesService(Path(td) / "notes.json")
+            ns.add_note("周会", kind="schedule", remind_at="2026-12-20 15:00", repeat="weekly", tag="工作")
+            ts = TimerService()
+            ts.add_timer(120, "小憩")
+
+            cal = MiniCalendarWidget()
+            cal.set_marker_dates({"2026-12-20"})
+            cal.select_day("2026-12-20")
+            self.assertEqual(cal.selected_day(), "2026-12-20")
+            cal.close()
+
+            ndlg = NoteEditDialog(theme_name="starlight", default_day="2026-12-20")
+            ndlg.ed_content.setText("写周报")
+            payload = ndlg.result_payload()
+            self.assertEqual(payload["content"], "写周报")
+            ndlg.close()
+
+            dlg = SettingsDialog(config=cfg, asset_manager=am, notes_service=ns, timer_service=ts, initial_tab=4)
+            self.assertEqual(dlg.stack.currentIndex(), 4)
+            collected = dlg._collect_settings()
+            self.assertEqual(collected["theme"], "starlight")
+            ts.cancel()
+            dlg.close()
+
+    def test_notes_window_quick_capture_views_and_sync(self):
+        import datetime
+        from pet.core.event_bus import EVENT_NOTES_UPDATED
+        from pet.services.notes_service import parse_quick_capture
+        from pet.ui.note_editor import NoteItemCard
+        from pet.ui.notes_window import NotesWindow
+        from pet.ui.theme import THEMES
+
+        ref = datetime.datetime(2026, 12, 18, 16, 0)
+        p1 = parse_quick_capture("明天上午九点半交实验报告 #学习", now=ref)
+        self.assertEqual(p1["content"], "交实验报告")
+        self.assertEqual(p1["remind_at"], "2026-12-19 09:30")
+        self.assertEqual(p1["kind"], "schedule")
+        self.assertEqual(p1["tag"], "学习")
+
+        p2 = parse_quick_capture("便签：记住检查接口文档 #工作", now=ref)
+        self.assertEqual(p2["kind"], "note")
+        self.assertEqual(p2["content"], "记住检查接口文档")
+        self.assertEqual(p2["tag"], "工作")
+
+        p3 = parse_quick_capture("交材料", now=ref, default_day="2026-12-22")
+        self.assertEqual(p3["remind_at"], "2026-12-22 09:00")
+        self.assertEqual(p3["kind"], "schedule")
+
+        _ensure_qapp()
+        with tempfile.TemporaryDirectory() as td:
+            ns = NotesService(Path(td) / "notes.json")
+            ts = TimerService()
+            updated_hits = []
+            handler = lambda **kw: updated_hits.append(1)
+            bus.on(EVENT_NOTES_UPDATED, handler)
+            try:
+                nw = NotesWindow(notes_service=ns, timer_service=ts)
+                for tk in THEMES:
+                    nw.set_theme(tk)
+
+                # 一行智能速记回车新增
+                nw.ed_quick.setText("明天上午9点半交报告 #学习")
+                self.assertFalse(nw.lbl_preview_chip.isHidden())
+                nw._submit_quick_capture()
+                self.assertEqual(nw.ed_quick.text(), "")
+                self.assertGreaterEqual(len(updated_hits), 1)
+                self.assertEqual(ns.list_tags(), ["学习"])
+
+                # 智能分组与双视图切换
+                counts = ns.counts_summary()
+                self.assertEqual(counts["pending"], 1)
+                self.assertEqual(counts["scheduled"], 1)
+                nw._select_bucket("tag:学习")
+                nw._switch_view("calendar")
+                self.assertEqual(nw.stack.currentIndex(), 1)
+                nw._switch_view("list")
+                self.assertEqual(nw.stack.currentIndex(), 0)
+
+                # NoteItemCard 默认隐藏悬停操作条
+                card = NoteItemCard(ns.list_notes()[0], THEMES["starlight"])
+                self.assertTrue(card.action_host.isHidden())
+                card.close()
+                ts.cancel()
+                nw.close()
+            finally:
+                bus.off(EVENT_NOTES_UPDATED, handler)
+
+    def test_extended_repeat_cycles_quick_menu_timer_and_screenshot(self):
+        import datetime
+        from PySide6.QtCore import QPoint, QRect
+        from pet.core.event_bus import EVENT_START_SCREENSHOT
+        from pet.services.notes_service import format_repeat_label, parse_natural_reminder
+        from pet.ui.note_editor import NoteEditDialog
+        from pet.ui.quick_menu import PetQuickMenu
+        from pet.ui.screenshot_tool import PinnedScreenshotWidget, RegionCaptureOverlay
+        from pet.ui.theme import THEMES
+        from pet.ui.timer_window import TimerWindow
+
+        # 1) 扩展重复周期自然语言解析与到期顺延
+        fri = datetime.datetime(2026, 12, 18, 9, 0)  # Friday
+        rw = parse_natural_reminder("每个工作日8点半打卡", now=fri)
+        self.assertEqual(rw["repeat"], "weekdays")
+        self.assertEqual(rw["remind_at"], "2026-12-21 08:30")  # 周五9点后下一个工作日是周一
+
+        r3 = parse_natural_reminder("每3天18:00浇花", now=fri)
+        self.assertEqual(r3["repeat"], "every:3:d")
+        self.assertEqual(format_repeat_label("every:3:d"), "每3天")
+        self.assertEqual(format_repeat_label("weekdays"), "工作日")
+
+        rm = parse_natural_reminder("每月15号10点交房租", now=fri)
+        self.assertEqual(rm["repeat"], "monthly")
+        self.assertEqual(rm["remind_at"], "2027-01-15 10:00")
+
+        with tempfile.TemporaryDirectory() as td:
+            ns = NotesService(Path(td) / "notes.json")
+            it_wd = ns.add_note("晨会", kind="schedule", remind_at="2026-12-18 08:30", repeat="weekdays")
+            it_mo = ns.add_note("月底复盘", kind="schedule", remind_at="2026-01-31 10:00", repeat="monthly")
+            due = ns.pop_due_reminders(now=datetime.datetime(2026, 12, 18, 9, 0))
+            self.assertEqual(len(due), 2)
+            by_id = {x["id"]: x for x in ns.list_notes()}
+            # 周五工作日提醒触发后顺延至下周一（跳过周六周日）
+            self.assertEqual(by_id[it_wd["id"]]["remind_at"], "2026-12-21 08:30")
+            self.assertFalse(by_id[it_wd["id"]]["reminded"])
+            # 月底 1-31 按月顺延后自动贴合月末日期且 > 2026-12-18
+            self.assertEqual(by_id[it_mo["id"]]["remind_at"], "2026-12-31 10:00")
+
+        _ensure_qapp()
+        # 2) NoteEditDialog 自定义周期选择
+        nd = NoteEditDialog(
+            item={"id": "x1", "content": "喝水", "remind_at": "2026-12-18 10:00", "repeat": "every:2:h"},
+            theme_name="sakura",
+        )
+        p_init = nd.result_payload()
+        self.assertEqual(p_init["repeat"], "every:2:h")
+        nd._select_repeat_option("weekdays")
+        self.assertEqual(nd.result_payload()["repeat"], "weekdays")
+        nd.close()
+
+        # 3) PetQuickMenu 极简重构（无动作演示格）+ 严格防遮挡定位与 PetWindow 右键触发
+        from PySide6.QtCore import QPoint, QSize
+        from PySide6.QtGui import QContextMenuEvent
+        from pet.ui.pet_window import PetWindow
+        from pet.ui.quick_menu import compute_non_overlapping_menu_pos
+
+        am = AssetManager(max_cached_clips=2)
+        am.preload(["idle"])
+        qm = PetQuickMenu(asset_manager=am)
+        for tk in THEMES:
+            qm.set_theme(tk)
+        qm.set_theme("sakura")
+        qm.adjustSize()
+        self.assertLess(qm.sizeHint().height(), 380)
+
+        fired_timer = []
+        qm.open_timer.connect(lambda: fired_timer.append(1))
+        qm._emit_timer()
+        self.assertEqual(len(fired_timer), 1)
+
+        # 验证 5 种边界位置（居中、靠右、靠左、右下角、半出屏）均严格不与角色重叠
+        scr = QRect(0, 0, 1920, 1040)
+        msz = qm.size()
+        for char_r in (
+            QRect(700, 400, 180, 280),
+            QRect(1720, 400, 180, 280),
+            QRect(10, 400, 180, 280),
+            QRect(1720, 740, 180, 280),
+            QRect(1840, 400, 180, 280),
+        ):
+            pt = compute_non_overlapping_menu_pos(char_r, msz, scr, gap=8)
+            self.assertFalse(QRect(pt, msz).intersects(char_r), f"浮盘遮挡人物: {char_r} vs {pt}")
+
+        pw = PetWindow()
+        pw.play_clip(am.get("idle"))
+        pw.move(600, 300)
+        char_rect = pw.character_global_rect()
+        self.assertLess(char_rect.width(), pw.width())  # 紧凑轮廓应窄于透明大画布
+        popped = []
+        pw.context_menu_requested.connect(
+            lambda pt: (popped.append(pt), qm.popup_at(pt, anchor_rect=pw.character_global_rect()))
+        )
+        pw.contextMenuEvent(QContextMenuEvent(QContextMenuEvent.Reason.Mouse, QPoint(180, 180), QPoint(780, 480)))
+        self.assertEqual(len(popped), 1)
+        self.assertTrue(qm.isVisible())
+        self.assertFalse(qm.geometry().intersects(char_rect))
+        qm.close()
+        pw.close()
+
+        # 4) TimerService 暂停/续时 + TimerWindow 双模式与迷你胶囊
+        ts = TimerService()
+        tid = ts.add_timer(600, "番茄钟")
+        self.assertTrue(ts.toggle_pause(tid))
+        before_left = ts.list_timers()[0]["left"]
+        ts._handle_tick()
+        self.assertEqual(ts.list_timers()[0]["left"], before_left)  # 暂停不扣秒
+        self.assertFalse(ts.toggle_pause(tid))
+        extended = ts.add_seconds(tid, 300)
+        self.assertEqual(extended["left"], before_left + 300)
+
+        tw = TimerWindow(timer_service=ts)
+        for tk in THEMES:
+            tw.set_theme(tk)
+        tw._switch_mode("stopwatch")
+        self.assertEqual(tw._mode, "stopwatch")
+        tw._switch_mode("countdown")
+        tw.set_mini_mode(True)
+        self.assertTrue(tw._mini_mode)
+        tw.set_mini_mode(False)
+        tw.close()
+        ts.cancel()
+
+        # 5) 区域截图遮罩 + 贴图置顶 + region 技能触发事件
+        pm = QPixmap(320, 200)
+        pm.fill()
+        ov = RegionCaptureOverlay(pm, QRect(0, 0, 320, 200), theme_name="sakura")
+        ov._selection = QRect(20, 20, 120, 80)
+        cropped = ov._cropped_selection()
+        self.assertEqual(cropped.width(), 120)
+        self.assertEqual(cropped.height(), 80)
+        ov.close()
+
+        pin_w = PinnedScreenshotWidget(cropped, theme_name="starlight")
+        pin_w._apply_scale(1.5)
+        self.assertGreater(pin_w.width(), 150)
+        pin_w.close()
+
+        shot_events = []
+        listener = lambda **kw: shot_events.append(1)
+        bus.on(EVENT_START_SCREENSHOT, listener)
+        try:
+            r_reg = execute("take_screenshot", {"mode": "region"}, ctx={"bus": bus})
+            self.assertTrue(r_reg.ok)
+            self.assertEqual(len(shot_events), 1)
+        finally:
+            bus.off(EVENT_START_SCREENSHOT, listener)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -14,7 +14,9 @@ try:
 except ImportError:  # pragma: no cover
     winreg = None
 
+from pet.core.event_bus import EVENT_START_SCREENSHOT
 from pet.skills.base import skill
+from pet.ui.path_links import make_path_token
 
 
 BROWSER_PRESETS: dict[str, tuple[str, tuple[str, ...], tuple[str, ...]]] = {
@@ -462,18 +464,30 @@ def open_url(target: str, engine: str = "", ctx=None) -> str:
 
 @skill(
     "take_screenshot",
-    "截取当前整个桌面屏幕，并保存为图片到系统图片目录",
-    {},
+    "截取屏幕图片（支持全屏保存并复制剪贴板，或传 mode='region' 进入拖拽框选与贴图模式）",
+    {
+        "mode": {
+            "type": "string",
+            "enum": ["full", "region"],
+            "description": "full 全屏截图（默认）；region 启动交互式框选截图与桌面贴图",
+        }
+    },
     category="实用",
     emotion="happy",
 )
-def take_screenshot(ctx=None) -> str:
+def take_screenshot(mode: str = "full", ctx=None) -> str:
+    m = (mode or "full").strip().lower()
+    if m == "region" and isinstance(ctx, dict) and ctx.get("bus") is not None:
+        ctx["bus"].emit(EVENT_START_SCREENSHOT)
+        return "好哒，请用鼠标框选要截取的区域（双击复制，点「贴图」可置顶对照）~"
+
     out_dir = Path.home() / "Pictures" / "DesktopPet_Screenshots"
     out_dir.mkdir(parents=True, exist_ok=True)
     fname = datetime.datetime.now().strftime("shot_%Y%m%d_%H%M%S.png")
     out_path = out_dir / fname
 
     saved = False
+    copied = False
     try:
         from PySide6.QtGui import QGuiApplication
 
@@ -482,6 +496,10 @@ def take_screenshot(ctx=None) -> str:
             pm = screen.grabWindow(0)
             if not pm.isNull() and pm.save(str(out_path), "PNG"):
                 saved = True
+                cb = QGuiApplication.clipboard()
+                if cb is not None:
+                    cb.setPixmap(pm)
+                    copied = True
     except Exception:
         saved = False
 
@@ -491,7 +509,9 @@ def take_screenshot(ctx=None) -> str:
         img = ImageGrab.grab()
         img.save(str(out_path), "PNG")
 
-    return f"咔嚓！已截图保存到 Pictures/DesktopPet_Screenshots/{fname}"
+    tok = make_path_token(out_path, f"Pictures/DesktopPet_Screenshots/{fname}")
+    copy_note = "并已复制到剪贴板，" if copied else "，"
+    return f"咔嚓！已全屏截图{copy_note}保存到 {tok}"
 
 
 @skill("lock_screen", "快速锁定当前 Windows 电脑屏幕", {}, dangerous=True, category="系统", emotion="shy")

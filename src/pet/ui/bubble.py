@@ -227,22 +227,33 @@ class ConfirmBubble(QWidget):
             f"QPushButton:hover {{ border-color: {t['accent']}; }}"
         )
 
-    def ask(self, text: str, on_answer: callable, title: str = "敏感操作确认"):
+    def ask(
+        self,
+        text: str,
+        on_answer: callable,
+        title: str = "敏感操作确认",
+        ok_text: str = "确认执行",
+        cancel_text: str = "取消",
+    ):
         self._title = (title or "敏感操作确认").replace("⚠️", "").strip()
         self._text = str(text or "").strip()
         self._callback = on_answer
+        self.btn_ok.setText(ok_text or "确认执行")
+        self.btn_cancel.setText(cancel_text or "取消")
 
         fm = QFontMetrics(self._font)
         flags = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop | Qt.TextFlag.TextWordWrap
         text_rect = fm.boundingRect(QRect(0, 0, 310, 10000), flags, self._text)
 
-        w = max(270, text_rect.width() + 38)
+        w = max(290, text_rect.width() + 38)
         h = max(124, text_rect.height() + 90)
         self.resize(w, h)
 
+        ok_w = max(78, self.btn_ok.fontMetrics().horizontalAdvance(self.btn_ok.text()) + 22)
+        cancel_w = max(62, self.btn_cancel.fontMetrics().horizontalAdvance(self.btn_cancel.text()) + 20)
         y = h - 40
-        self.btn_ok.setGeometry(w - 164, y, 78, 28)
-        self.btn_cancel.setGeometry(w - 78, y, 62, 28)
+        self.btn_cancel.setGeometry(w - cancel_w - 14, y, cancel_w, 28)
+        self.btn_ok.setGeometry(w - cancel_w - 22 - ok_w, y, ok_w, 28)
 
         self.show()
         self.raise_()

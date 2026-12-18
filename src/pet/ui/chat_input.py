@@ -192,10 +192,11 @@ class _StatusDot(QWidget):
 
 
 class ChatInputBar(QWidget):
-    """极简圆角悬浮输入条：支持 AI 状态指示、线性历史按钮与上下方向键回溯。"""
+    """极简圆角悬浮输入条：支持 AI 状态指示、展开连续对话窗口、线性历史按钮与上下方向键回溯。"""
 
     submitted = Signal(str)
     history_toggled = Signal()
+    expand_requested = Signal(str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -205,7 +206,7 @@ class ChatInputBar(QWidget):
             | Qt.WindowType.Tool
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-        self.setFixedSize(388, 50)
+        self.setFixedSize(416, 50)
         self._theme = get_theme("snow_blue")
         self._sent_history: list[str] = []
         self._hist_cursor = 0
@@ -223,7 +224,7 @@ class ChatInputBar(QWidget):
         self.btn_history.clicked.connect(self.history_toggled.emit)
 
         self.edit = QLineEdit(self)
-        self.edit.setPlaceholderText("和真白说点什么… (↑↓ 翻记录)")
+        self.edit.setPlaceholderText("和真白说点什么… (↑↓)")
         self.edit.setFont(QFont("Microsoft YaHei", 10.5))
         self.edit.installEventFilter(self)
 
@@ -231,6 +232,12 @@ class ChatInputBar(QWidget):
         self.btn_send.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_send.setFixedSize(56, 30)
         self.btn_send.setFont(QFont("Microsoft YaHei", 10, QFont.Weight.Bold))
+
+        self.btn_expand = QPushButton("", self)
+        self.btn_expand.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_expand.setFixedSize(24, 24)
+        self.btn_expand.setToolTip("展开连续对话窗口 (Ctrl+Shift+M)")
+        self.btn_expand.clicked.connect(self._request_expand)
 
         self.btn_close = QPushButton("", self)
         self.btn_close.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -244,6 +251,7 @@ class ChatInputBar(QWidget):
         layout.addWidget(self.btn_history)
         layout.addWidget(self.edit, 1)
         layout.addWidget(self.btn_send)
+        layout.addWidget(self.btn_expand)
         layout.addWidget(self.btn_close)
 
         self.set_theme("snow_blue")
@@ -264,6 +272,11 @@ class ChatInputBar(QWidget):
             f"QPushButton {{ background: transparent; border: none; border-radius: 6px; }}"
             f"QPushButton:hover {{ background-color: {t['card_alt']}; }}"
         )
+        self.btn_expand.setIcon(make_icon("expand", t["text_muted"], 13))
+        self.btn_expand.setStyleSheet(
+            f"QPushButton {{ background: transparent; border: none; border-radius: 6px; }}"
+            f"QPushButton:hover {{ background-color: {t['card_alt']}; }}"
+        )
         self.btn_close.setIcon(make_icon("close", t["text_muted"], 12))
         self.btn_close.setStyleSheet(
             f"QPushButton {{ background: transparent; border: none; border-radius: 6px; }}"
@@ -273,6 +286,12 @@ class ChatInputBar(QWidget):
 
     def set_ai_status(self, state: str, label: str = ""):
         self.status_dot.set_status(state, label)
+
+    def _request_expand(self):
+        draft = self.edit.text().strip()
+        self.edit.clear()
+        self.hide()
+        self.expand_requested.emit(draft)
 
     def _send(self):
         text = self.edit.text().strip()
@@ -289,6 +308,10 @@ class ChatInputBar(QWidget):
 
     def eventFilter(self, obj, event):
         if obj is self.edit and event.type() == event.Type.KeyPress:
+            mods = event.modifiers()
+            if (mods & Qt.KeyboardModifier.ControlModifier) and (mods & Qt.KeyboardModifier.ShiftModifier) and event.key() == Qt.Key.Key_M:
+                self._request_expand()
+                return True
             if event.key() == Qt.Key.Key_Up and self._sent_history:
                 self._hist_cursor = max(0, self._hist_cursor - 1)
                 self.edit.setText(self._sent_history[self._hist_cursor])

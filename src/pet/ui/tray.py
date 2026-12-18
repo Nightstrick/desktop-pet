@@ -26,6 +26,10 @@ class Tray:
         on_toggle_visible=None,
         on_quit=None,
         on_chat=None,
+        on_chat_window=None,
+        on_notes=None,
+        on_timer=None,
+        on_screenshot=None,
         on_settings=None,
         on_random_anim=None,
         on_campus_connect=None,
@@ -33,6 +37,10 @@ class Tray:
         self._on_toggle = on_toggle_visible
         self._on_quit = on_quit
         self._on_chat = on_chat
+        self._on_chat_window = on_chat_window
+        self._on_notes = on_notes
+        self._on_timer = on_timer
+        self._on_screenshot = on_screenshot
         self._on_settings = on_settings
         self._on_random_anim = on_random_anim
         self._on_campus_connect = on_campus_connect
@@ -44,8 +52,20 @@ class Tray:
         act_show = QAction("显示 / 隐藏", parent_window)
         act_show.triggered.connect(self._toggle)
 
-        act_chat = QAction("和真白对话", parent_window)
+        act_chat_win = QAction("连续对话窗口", parent_window)
+        act_chat_win.triggered.connect(self._chat_window)
+
+        act_chat = QAction("快捷输入条", parent_window)
         act_chat.triggered.connect(self._chat)
+
+        act_notes = QAction("日历与便签", parent_window)
+        act_notes.triggered.connect(self._notes)
+
+        act_timer = QAction("专注计时浮窗", parent_window)
+        act_timer.triggered.connect(self._timer)
+
+        act_shot = QAction("区域框选截图", parent_window)
+        act_shot.triggered.connect(self._screenshot)
 
         act_rand = QAction("随机演一个动作", parent_window)
         act_rand.triggered.connect(self._random_anim)
@@ -60,7 +80,11 @@ class Tray:
         act_quit.triggered.connect(self._quit)
 
         menu.addAction(act_show)
+        menu.addAction(act_chat_win)
         menu.addAction(act_chat)
+        menu.addAction(act_notes)
+        menu.addAction(act_timer)
+        menu.addAction(act_shot)
         menu.addAction(act_rand)
         menu.addAction(act_campus)
         menu.addSeparator()
@@ -100,6 +124,34 @@ class Tray:
                 self._on_chat()
         except Exception as exc:
             log_swallowed("tray.trigger_chat", exc)
+
+    def _chat_window(self):
+        try:
+            if callable(self._on_chat_window):
+                self._on_chat_window()
+        except Exception as exc:
+            log_swallowed("tray.trigger_chat_window", exc)
+
+    def _notes(self):
+        try:
+            if callable(self._on_notes):
+                self._on_notes()
+        except Exception as exc:
+            log_swallowed("tray.trigger_notes", exc)
+
+    def _timer(self):
+        try:
+            if callable(self._on_timer):
+                self._on_timer()
+        except Exception as exc:
+            log_swallowed("tray.trigger_timer", exc)
+
+    def _screenshot(self):
+        try:
+            if callable(self._on_screenshot):
+                self._on_screenshot()
+        except Exception as exc:
+            log_swallowed("tray.trigger_screenshot", exc)
 
     def _settings(self):
         try:

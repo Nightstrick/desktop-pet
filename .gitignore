@@ -42,4 +42,5 @@ dist/
 # 本地生成的配置与个人待办（可能含个人坐标或 API Key，绝不进仓库）
 pet_config.json
 pet_notes.json
+pet_history.json
 *.spec

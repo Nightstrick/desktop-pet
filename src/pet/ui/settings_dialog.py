@@ -1,5 +1,6 @@
 """极简高效偏好设置中心（Linear + macOS Sequoia + Raycast 风格）：极速缩略图、线性图标、分段控件与内嵌分组列表。"""
 import copy
+import datetime
 import os
 from pathlib import Path
 import sys
@@ -16,6 +17,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QProgressBar,
     QPushButton,
     QScrollArea,
     QSlider,
@@ -27,14 +29,23 @@ from PySide6.QtWidgets import (
 
 from pet.agent.agent import PERSONA_PRESETS
 from pet.agent.llm import API_PRESETS, OllamaLLM, OpenAICompatibleLLM
-from pet.core.event_bus import bus, EVENT_CONFIG_CHANGED, EVENT_PLAY_ANIMATION
+from pet.core.event_bus import (
+    bus,
+    EVENT_CONFIG_CHANGED,
+    EVENT_NOTES_UPDATED,
+    EVENT_OPEN_CHAT_WINDOW,
+    EVENT_OPEN_NOTES,
+    EVENT_PLAY_ANIMATION,
+)
 from pet.core.logging import log_swallowed
 from pet.core.state_machine import PetState, STATE_META
 from pet.paths import CONFIG
 from pet.services.campus_net import CAMPUS_CARRIERS, DEFAULT_PORTAL_URL, connect_campus_network
+from pet.services.notes_service import parse_quick_capture
 from pet.skills.base import REGISTRY
 from pet.skills.builtin.system import BROWSER_PRESETS
 from pet.ui.icons import make_icon
+from pet.ui.note_editor import NoteEditDialog, NoteItemCard, format_friendly_remind
 from pet.ui.theme import (
     InsetGroup,
     SegmentedControl,
@@ -264,6 +275,9 @@ class SettingsDialog(QDialog):
         agent=None,
         on_live_preview: Optional[Callable[[dict], None]] = None,
         on_applied: Optional[Callable[[], None]] = None,
+        on_open_chat: Optional[Callable[[], None]] = None,
+        on_open_notes_window: Optional[Callable[[], None]] = None,
+        initial_tab: int = 0,
         parent=None,
     ):
         super().__init__(parent)
@@ -274,6 +288,8 @@ class SettingsDialog(QDialog):
         self.agent = agent
         self._on_live_preview = on_live_preview
         self._on_applied = on_applied
+        self._on_open_chat = on_open_chat
+        self._on_open_notes_window = on_open_notes_window
 
         self._initial_snapshot = copy.deepcopy(getattr(config, "data", {}))
         self._theme_name = str(config.get("theme", "snow_blue") or "snow_blue")
@@ -292,7 +308,7 @@ class SettingsDialog(QDialog):
         self._active_category: str = "全部"
 
         self.setWindowTitle("真白 · 偏好设置")
-        self.resize(940, 680)
+        self.resize(960, 700)
         self.setMinimumSize(860, 600)
         if self.assets is not None:
             ic = self.assets.get_icon_pixmap()
@@ -302,6 +318,10 @@ class SettingsDialog(QDialog):
         self._build_ui()
         self._load_values()
         self._apply_theme(self._theme_name)
+        self.switch_tab(max(0, min(4, int(initial_tab))))
+
+        self._notes_bus_handler = lambda **kw: self._refresh_notes_ui()
+        bus.on(EVENT_NOTES_UPDATED, self._notes_bus_handler)
 
         self._timer_refresh = QTimer(self)
         self._timer_refresh.setInterval(1000)
@@ -456,7 +476,7 @@ class SettingsDialog(QDialog):
             ("sparkles", "动作剧场", 1),
             ("cpu", "AI 模型与人设", 2),
             ("grid", "技能与快捷", 3),
-            ("bookmark", "便签与计时", 4),
+            ("calendar", "日历与便签", 4),
         ]
         self._nav_buttons: list[tuple[str, QPushButton]] = []
         for icon_name, text, idx in self._nav_defs:
@@ -468,7 +488,12 @@ class SettingsDialog(QDialog):
             self._nav_buttons.append((icon_name, btn))
 
         sb_lay.addStretch(1)
-        ver_lbl = QLabel("Mashiro · v2.0", sidebar)
+        self.btn_open_chat = QPushButton("  打开连续对话", sidebar)
+        self.btn_open_chat.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_open_chat.clicked.connect(self._trigger_open_chat_window)
+        sb_lay.addWidget(self.btn_open_chat)
+        sb_lay.addSpacing(6)
+        ver_lbl = QLabel("Mashiro · v2.5", sidebar)
         ver_lbl.setProperty("class", "Muted")
         ver_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         sb_lay.addWidget(ver_lbl)
@@ -516,15 +541,29 @@ class SettingsDialog(QDialog):
     def switch_tab(self, index: int):
         self.stack.setCurrentIndex(index)
         t = get_theme(self._theme_name)
+        sb_active = t.get("sidebar_active_text", t["accent"])
+        sb_muted = t.get("sidebar_muted", t["text_muted"])
         for i, (icon_name, btn) in enumerate(self._nav_buttons):
             active = i == index
             btn.setProperty("active", "true" if active else "false")
-            btn.setIcon(make_icon(icon_name, t["accent"] if active else t["text_muted"], 15))
+            btn.setIcon(make_icon(icon_name, sb_active if active else sb_muted, 15))
             btn.style().unpolish(btn)
             btn.style().polish(btn)
         if index == 4:
             self._refresh_notes_ui()
             self._refresh_timers_ui()
+
+    def _trigger_open_chat_window(self):
+        if callable(self._on_open_chat):
+            self._on_open_chat()
+        else:
+            bus.emit(EVENT_OPEN_CHAT_WINDOW)
+
+    def _trigger_open_notes_window(self):
+        if callable(self._on_open_notes_window):
+            self._on_open_notes_window()
+        else:
+            bus.emit(EVENT_OPEN_NOTES)
 
     # ================================================================
     # Tab 1: 外观与窗口
@@ -538,10 +577,10 @@ class SettingsDialog(QDialog):
         self._add_page_header(lay, "外观与窗口", "统一设定界面配色、真白桌面大小、透明度以及窗口行为。")
 
         self._add_group_title(lay, "主题配色")
-        theme_row = QHBoxLayout()
-        theme_row.setSpacing(10)
+        theme_grid = QGridLayout()
+        theme_grid.setSpacing(10)
         self._theme_cards: dict[str, QFrame] = {}
-        for key, tinfo in THEMES.items():
+        for idx_t, (key, tinfo) in enumerate(THEMES.items()):
             card = QFrame(page)
             card.setObjectName("ThemeCard")
             card.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -561,9 +600,9 @@ class SettingsDialog(QDialog):
             cl.addWidget(swatch)
             cl.addLayout(tcol, 1)
             card.mouseReleaseEvent = lambda ev, k=key: self._select_theme(k) if ev.button() == Qt.MouseButton.LeftButton else None
-            theme_row.addWidget(card, 1)
+            theme_grid.addWidget(card, idx_t // 2, idx_t % 2)
             self._theme_cards[key] = card
-        lay.addLayout(theme_row)
+        lay.addLayout(theme_grid)
 
         self._add_group_title(lay, "显示与帧率")
         grp_disp = self._make_inset_group()
@@ -1000,21 +1039,46 @@ class SettingsDialog(QDialog):
         return self._wrap_scroll(page)
 
     # ================================================================
-    # Tab 5: 便签与计时
+    # Tab 5: 日历便签与计时（极简清爽版 + 一键打开独立记事窗口）
     # ================================================================
     def _build_notes_tab(self) -> QScrollArea:
         page = QWidget()
         lay = QVBoxLayout(page)
         lay.setContentsMargins(24, 20, 24, 20)
-        lay.setSpacing(12)
+        lay.setSpacing(14)
 
-        self._add_page_header(lay, "便签与计时", "随时新增待办事项、管理运行中的倒计时，并与真白对话同步。")
+        self._add_page_header(lay, "日历与便签", "管理提醒汇总偏好、速记待办与运行中的倒计时；日常记事推荐使用独立记事窗口。")
 
-        self._add_group_title(lay, "待办与随手便签")
+        # 顶栏独立记事窗口引导卡片
+        self.card_upcoming = QFrame(page)
+        self.card_upcoming.setObjectName("UpcomingCard")
+        self.card_upcoming.setProperty("class", "SettingCard")
+        up_lay = QHBoxLayout(self.card_upcoming)
+        up_lay.setContentsMargins(16, 12, 16, 12)
+        up_lay.setSpacing(12)
+        self.lbl_upcoming_icon = QLabel(self.card_upcoming)
+        up_col = QVBoxLayout()
+        up_col.setSpacing(3)
+        self.lbl_next_reminder = QLabel("暂时没有即将到点的提醒", self.card_upcoming)
+        self.lbl_next_reminder.setFont(QFont("Microsoft YaHei", 10.5, QFont.Weight.Bold))
+        self.lbl_next_meta = QLabel("独立记事窗口提供一行智能速记、标签分组与大格月历视图。", self.card_upcoming)
+        self.lbl_next_meta.setProperty("class", "Muted")
+        up_col.addWidget(self.lbl_next_reminder)
+        up_col.addWidget(self.lbl_next_meta)
+        self.btn_open_notes_win = QPushButton(" 打开记事窗口", self.card_upcoming)
+        self.btn_open_notes_win.setProperty("class", "PrimaryBtn")
+        self.btn_open_notes_win.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_open_notes_win.clicked.connect(self._trigger_open_notes_window)
+        up_lay.addWidget(self.lbl_upcoming_icon)
+        up_lay.addLayout(up_col, 1)
+        up_lay.addWidget(self.btn_open_notes_win)
+        lay.addWidget(self.card_upcoming)
+
+        self._add_group_title(lay, "快速记事与提醒偏好")
         grp_notes = self._make_inset_group()
         w_add, l_add = self._make_row_widget()
         self.ed_new_note = QLineEdit(w_add)
-        self.ed_new_note.setPlaceholderText("写一条新待办或备忘…")
+        self.ed_new_note.setPlaceholderText("快速记一条… 支持「明天9点半交报告 #学习」，回车即记")
         self.ed_new_note.returnPressed.connect(self._add_note_from_ui)
         self.btn_add_note = QPushButton(" 添加", w_add)
         self.btn_add_note.setProperty("class", "PrimaryBtn")
@@ -1030,10 +1094,11 @@ class SettingsDialog(QDialog):
         grp_notes.add_row(w_add)
 
         w_rem, l_rem = self._make_row_widget()
-        l_rem.addWidget(QLabel("单条提醒", w_rem))
+        lbl_rem_t = QLabel("可选提醒时间", w_rem)
+        lbl_rem_t.setFixedWidth(104)
         self.cmb_note_remind = QComboBox(w_rem)
         for rl_txt, rl_val in (
-            ("不设提醒", ""),
+            ("自动识别/不设", ""),
             ("15 分钟后", "+15m"),
             ("30 分钟后", "+30m"),
             ("1 小时后", "+1h"),
@@ -1042,16 +1107,17 @@ class SettingsDialog(QDialog):
             self.cmb_note_remind.addItem(rl_txt, rl_val)
         self.cmb_note_remind.currentIndexChanged.connect(lambda _i: self._on_note_remind_preset_changed())
         self.ed_note_remind_time = QLineEdit(w_rem)
-        self.ed_note_remind_time.setPlaceholderText("如 18:30 或 12-15 09:00")
+        self.ed_note_remind_time.setPlaceholderText("如 18:30 或 明天9点半")
         self.ed_note_remind_time.setEnabled(False)
+        l_rem.addWidget(lbl_rem_t)
         l_rem.addWidget(self.cmb_note_remind)
         l_rem.addWidget(self.ed_note_remind_time, 1)
         grp_notes.add_row(w_rem)
 
         w_bar, l_bar = self._make_row_widget()
-        l_bar.addWidget(QLabel("显示顺序", w_bar))
+        l_bar.addWidget(QLabel("默认排序", w_bar))
         self.seg_notes_order = SegmentedControl(
-            [("最新在前（倒序）", True), ("最早在前（正序）", False)],
+            [("最新在前", True), ("最早在前", False)],
             True,
             parent=self,
         )
@@ -1059,7 +1125,7 @@ class SettingsDialog(QDialog):
         self._segments.append(self.seg_notes_order)
         l_bar.addWidget(self.seg_notes_order)
         l_bar.addStretch(1)
-        l_bar.addWidget(QLabel("未完成定时汇总", w_bar))
+        l_bar.addWidget(QLabel("未完成汇总提醒", w_bar))
         self.cmb_todo_remind = QComboBox(w_bar)
         for tr_txt, tr_mins in (
             ("仅按单条提醒", 0),
@@ -1070,13 +1136,14 @@ class SettingsDialog(QDialog):
             self.cmb_todo_remind.addItem(tr_txt, tr_mins)
         l_bar.addWidget(self.cmb_todo_remind)
         grp_notes.add_row(w_bar)
+        lay.addWidget(grp_notes)
 
+        self._add_group_title(lay, "近期记事预览（双击编辑 · 悬停操作）")
         w_list = QWidget(page)
         self.notes_list_layout = QVBoxLayout(w_list)
-        self.notes_list_layout.setContentsMargins(12, 8, 12, 10)
-        self.notes_list_layout.setSpacing(6)
-        grp_notes.add_row(w_list)
-        lay.addWidget(grp_notes)
+        self.notes_list_layout.setContentsMargins(0, 0, 0, 0)
+        self.notes_list_layout.setSpacing(8)
+        lay.addWidget(w_list)
 
         self._add_group_title(lay, "运行中的倒计时")
         grp_t = self._make_inset_group()
@@ -1245,6 +1312,22 @@ class SettingsDialog(QDialog):
         self._avatar_frame.setStyleSheet(
             f"QFrame#AvatarRing {{ background-color: {t['card']}; border: 1.5px solid {t['border']}; border-radius: 42px; }}"
         )
+        sb_hover = t.get("sidebar_hover_bg", t["card_alt"])
+        sb_text = t.get("sidebar_text", t["text"])
+        sb_active_bg = t.get("sidebar_active_bg", t["accent_soft"])
+        sb_active_text = t.get("sidebar_active_text", t["accent"])
+        sb_muted = t.get("sidebar_muted", t["text_muted"])
+        self.btn_open_chat.setIcon(make_icon("chat", sb_active_text, 14))
+        self.btn_open_chat.setStyleSheet(
+            f"QPushButton {{ text-align: left; padding: 8px 12px; border: 1px solid {t['border']}; border-radius: 8px;"
+            f" background-color: {sb_active_bg}; color: {sb_text}; font-size: 9.8pt; font-weight: bold; }}"
+            f"QPushButton:hover {{ background-color: {sb_hover}; }}"
+        )
+        if hasattr(self, "lbl_upcoming_icon"):
+            self.lbl_upcoming_icon.setPixmap(make_icon("calendar", t["accent"], 22).pixmap(22, 22))
+        if hasattr(self, "btn_open_notes_win"):
+            self.btn_open_notes_win.setIcon(make_icon("expand", "#FFFFFF", 13))
+
         for sw in self._switches:
             sw.set_colors(t["accent"], t["switch_off"])
         for grp in self._inset_groups:
@@ -1279,7 +1362,10 @@ class SettingsDialog(QDialog):
         cur_tab = self.stack.currentIndex() if hasattr(self, "stack") else 0
         for i, (icon_name, btn) in enumerate(self._nav_buttons):
             active = i == cur_tab
-            btn.setIcon(make_icon(icon_name, t["accent"] if active else t["text_muted"], 15))
+            btn.setIcon(make_icon(icon_name, sb_active_text if active else sb_muted, 15))
+        if hasattr(self, "notes_list_layout") and cur_tab == 4:
+            self._refresh_notes_ui()
+            self._refresh_timers_ui()
 
     def _select_provider(self, pkey: str):
         self._provider = pkey if pkey in ("ollama", "api", "offline") else "ollama"
@@ -1412,6 +1498,8 @@ class SettingsDialog(QDialog):
             item = lay.takeAt(0)
             w = item.widget()
             if w is not None:
+                w.hide()
+                w.setParent(None)
                 w.deleteLater()
 
     def _on_note_remind_preset_changed(self):
@@ -1420,84 +1508,108 @@ class SettingsDialog(QDialog):
         if is_custom:
             self.ed_note_remind_time.setFocus()
 
+    def _open_edit_note_dialog(self, item: dict):
+        if self.notes is None:
+            return
+        dlg = NoteEditDialog(item=item, theme_name=self._theme_name, parent=self)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            if dlg.was_deleted:
+                self.notes.delete_note(item["id"])
+                return
+            data = dlg.result_payload()
+            if data.get("content"):
+                self.notes.update_note(
+                    item["id"],
+                    content=data["content"],
+                    kind=data["kind"],
+                    remind_at=data["remind_at"],
+                    repeat=data["repeat"],
+                    tag=data["tag"],
+                    pinned=data["pinned"],
+                )
+
+    def refresh_notes(self):
+        self._refresh_notes_ui()
+
     def _refresh_notes_ui(self):
         self._clear_layout(self.notes_list_layout)
         if self.notes is None:
             return
+
+        counts = self.notes.counts_summary()
+        up_list = self.notes.upcoming_reminders(limit=1)
+        if up_list:
+            nxt = up_list[0]
+            friendly, _ = format_friendly_remind(nxt.get("remind_at", ""), nxt.get("repeat", "once"))
+            self.lbl_next_reminder.setText(f"下一项提醒：{nxt['content']}")
+            self.lbl_next_meta.setText(f"⏰ {friendly}  ·  当前共有 {counts['pending']} 条未完成事项")
+        else:
+            self.lbl_next_reminder.setText(
+                f"当前共有 {counts['pending']} 条未完成事项" if counts["pending"] else "当前记事本轻松清空~"
+            )
+            self.lbl_next_meta.setText("点击右侧打开独立记事窗口，体验一行速记、标签分组与月历视图。")
+
         desc = bool(self.seg_notes_order.value()) if hasattr(self, "seg_notes_order") else True
         items = self.notes.list_notes(include_done=True, descending=desc)
         if not items:
-            lbl = QLabel("还没有记录任何待办或便签。")
+            lbl = QLabel("还没有记录任何待办或便签，可以在上方输入框随手记一条~")
             lbl.setProperty("class", "Muted")
             self.notes_list_layout.addWidget(lbl)
             return
 
         t = get_theme(self._theme_name)
-        for it in items[:25]:
-            row_f = QFrame(self)
-            row_f.setObjectName("NoteRow")
-            row_f.setStyleSheet(
-                f"QFrame#NoteRow {{ background: {t['card_alt']}; border: 1px solid {t['border']}; border-radius: 7px; }}"
-            )
-            rl = QHBoxLayout(row_f)
-            rl.setContentsMargins(10, 6, 8, 6)
-            rl.setSpacing(8)
-            done = bool(it.get("done"))
-
-            btn_chk = QPushButton("", row_f)
-            btn_chk.setFixedSize(22, 22)
-            btn_chk.setCursor(Qt.CursorShape.PointingHandCursor)
-            btn_chk.setStyleSheet("border: none; background: transparent;")
-            btn_chk.setIcon(make_icon("check" if done else "circle", t["success"] if done else t["text_muted"], 15))
-            btn_chk.clicked.connect(lambda _=False, nid=it["id"]: self._toggle_note(nid))
-
-            rem_str = str(it.get("remind_at") or "").strip()
-            rem_tag = ""
-            if rem_str:
-                rem_tag = f"  ·  {'已提醒' if it.get('reminded') else '⏰ ' + rem_str}"
-            txt = QLabel(f"{it['content']}  ·  {it.get('created_at', '')}{rem_tag}", row_f)
-            txt.setWordWrap(True)
-            if done:
-                txt.setStyleSheet(f"color: {t['text_muted']}; text-decoration: line-through;")
-
-            btn_del = QPushButton("", row_f)
-            btn_del.setFixedSize(24, 24)
-            btn_del.setCursor(Qt.CursorShape.PointingHandCursor)
-            btn_del.setStyleSheet("border: none; background: transparent;")
-            btn_del.setIcon(make_icon("trash", t["text_muted"], 13))
-            btn_del.clicked.connect(lambda _=False, nid=it["id"]: self._delete_note(nid))
-
-            rl.addWidget(btn_chk)
-            rl.addWidget(txt, 1)
-            rl.addWidget(btn_del)
-            self.notes_list_layout.addWidget(row_f)
+        for it in items[:18]:
+            card = NoteItemCard(it, t, parent=self)
+            card.toggled.connect(self._toggle_note)
+            card.pinned_toggled.connect(self._toggle_pin_note)
+            card.snooze_requested.connect(lambda nid, m: self._snooze_note(nid, m))
+            card.reschedule_requested.connect(self._reschedule_note)
+            card.edit_requested.connect(self._open_edit_note_dialog)
+            card.delete_requested.connect(self._delete_note)
+            self.notes_list_layout.addWidget(card)
 
     def _add_note_from_ui(self):
         txt = self.ed_new_note.text().strip()
         if not txt or self.notes is None:
             return
+        parsed = parse_quick_capture(txt)
         preset = str(self.cmb_note_remind.currentData() or "")
-        remind_raw = self.ed_note_remind_time.text().strip() if preset == "custom" else preset
-        self.notes.add_note(txt, kind="todo", remind_at=remind_raw)
+        remind_override = self.ed_note_remind_time.text().strip() if preset == "custom" else preset
+        remind_final = remind_override or parsed["remind_at"]
+        self.notes.add_note(
+            parsed["content"],
+            kind="schedule" if remind_override and parsed["kind"] == "todo" else parsed["kind"],
+            remind_at=remind_final,
+            repeat=parsed["repeat"],
+            tag=parsed["tag"],
+        )
         self.ed_new_note.clear()
         self.cmb_note_remind.setCurrentIndex(0)
         self.ed_note_remind_time.clear()
-        self._refresh_notes_ui()
+
+    def _toggle_pin_note(self, nid: str):
+        if self.notes:
+            self.notes.toggle_pin(nid)
+
+    def _snooze_note(self, nid: str, mins: int = 10):
+        if self.notes:
+            self.notes.snooze_note(nid, minutes=mins)
+
+    def _reschedule_note(self, nid: str, expr: str):
+        if self.notes:
+            self.notes.set_reminder(nid, expr)
 
     def _toggle_note(self, nid: str):
         if self.notes:
             self.notes.toggle_note(nid)
-            self._refresh_notes_ui()
 
     def _delete_note(self, nid: str):
         if self.notes:
             self.notes.delete_note(nid)
-            self._refresh_notes_ui()
 
     def _clear_done_notes(self):
         if self.notes:
             self.notes.clear_done()
-            self._refresh_notes_ui()
 
     def _quick_start_timer(self, secs: int, label: str):
         if self.timers is not None:
@@ -1527,8 +1639,11 @@ class SettingsDialog(QDialog):
             row_f.setStyleSheet(
                 f"QFrame#TimerRow {{ background: {t['card_alt']}; border: 1px solid {t['border']}; border-radius: 7px; }}"
             )
-            rl = QHBoxLayout(row_f)
-            rl.setContentsMargins(10, 6, 8, 6)
+            vl = QVBoxLayout(row_f)
+            vl.setContentsMargins(10, 6, 8, 6)
+            vl.setSpacing(5)
+
+            rl = QHBoxLayout()
             rl.setSpacing(8)
             ic_lbl = QLabel(row_f)
             ic_lbl.setPixmap(make_icon("clock", t["accent"], 14).pixmap(14, 14))
@@ -1542,6 +1657,20 @@ class SettingsDialog(QDialog):
             rl.addWidget(ic_lbl)
             rl.addWidget(lbl, 1)
             rl.addWidget(btn_stop)
+            vl.addLayout(rl)
+
+            total_s = max(1, int(it.get("total", 1) or 1))
+            elapsed_s = max(0, min(total_s, total_s - int(it.get("left", 0) or 0)))
+            bar = QProgressBar(row_f)
+            bar.setTextVisible(False)
+            bar.setFixedHeight(4)
+            bar.setRange(0, total_s)
+            bar.setValue(elapsed_s)
+            bar.setStyleSheet(
+                f"QProgressBar {{ background: {t['border']}; border: none; border-radius: 2px; }}"
+                f"QProgressBar::chunk {{ background: {t['accent']}; border-radius: 2px; }}"
+            )
+            vl.addWidget(bar)
             self.timers_list_layout.addWidget(row_f)
 
     # ================================================================
@@ -1629,6 +1758,8 @@ class SettingsDialog(QDialog):
         super().reject()
 
     def closeEvent(self, event):
+        if hasattr(self, "_notes_bus_handler"):
+            bus.off(EVENT_NOTES_UPDATED, self._notes_bus_handler)
         if self._timer_refresh.isActive():
             self._timer_refresh.stop()
         if self._probe_worker is not None and self._probe_worker.isRunning():
