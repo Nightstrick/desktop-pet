@@ -42,6 +42,15 @@ from pet.core.state_machine import PetState, STATE_META
 from pet.paths import CONFIG
 from pet.services.campus_net import CAMPUS_CARRIERS, DEFAULT_PORTAL_URL, connect_campus_network
 from pet.services.notes_service import parse_quick_capture
+from pet.services.tts_service import (
+    GEMINI_VOICES,
+    SAMPLE_SENTENCES,
+    TTS_EMOTION_STYLES,
+    TTS_GSV_IDLE_OPTIONS,
+    TTS_LANGUAGES,
+    TTSService,
+    normalize_tts_language,
+)
 from pet.skills.base import REGISTRY
 from pet.skills.builtin.system import BROWSER_PRESETS
 from pet.ui.icons import make_icon
@@ -174,6 +183,57 @@ class _CampusTestWorker(QThread):
             self.done.emit(False, f"校园网认证测试异常：{exc}")
 
 
+class _TTSTestWorker(QThread):
+    """后台测试 TTS 连通性，避免界面卡顿。"""
+
+    done = Signal(bool, str)
+
+    def __init__(self, tts_service: TTSService, cfg_override: dict, parent=None):
+        super().__init__(parent)
+        self.tts_service = tts_service
+        self.cfg_override = dict(cfg_override)
+
+    def run(self):
+        try:
+            ok, msg = self.tts_service.test_connection(override_cfg=self.cfg_override)
+            self.done.emit(ok, msg)
+        except Exception as exc:
+            self.done.emit(False, f"语音连接测试异常：{exc}")
+
+
+class _GSVActionWorker(QThread):
+    """后台拉起或停止本地 GPT-SoVITS api_v2 服务并自动加载 v5turbo 权重。"""
+
+    done = Signal(bool, str)
+
+    def __init__(self, tts_service: TTSService, action: str, cfg_override: dict, parent=None):
+        super().__init__(parent)
+        self.tts_service = tts_service
+        self.action = action
+        self.cfg_override = dict(cfg_override)
+
+    def run(self):
+        try:
+            if self.action == "stop":
+                stopped = self.tts_service.stop_local_gsv(include_external=True)
+                msg = (
+                    "已停止本地 GPT-SoVITS 服务并释放提交内存与显存（下次说话可自动按需唤醒）。"
+                    if stopped
+                    else "当前未检测到运行中的本地 GPT-SoVITS 服务。"
+                )
+                self.done.emit(True, msg)
+            else:
+                ok, msg = self.tts_service.gsv_manager.start(
+                    gsv_root=str(self.cfg_override.get("tts_gsv_root") or ""),
+                    url=str(self.cfg_override.get("tts_gsv_url") or "http://127.0.0.1:9880"),
+                    gpt_weights=str(self.cfg_override.get("tts_gsv_gpt_weights") or ""),
+                    sovits_weights=str(self.cfg_override.get("tts_gsv_sovits_weights") or ""),
+                )
+                self.done.emit(ok, msg)
+        except Exception as exc:
+            self.done.emit(False, f"本地服务操作异常：{exc}")
+
+
 class _SwatchBadge(QWidget):
     """极简双色小色块（底色圆 + 强调色小点），用于主题卡片视觉预览。"""
 
@@ -273,6 +333,7 @@ class SettingsDialog(QDialog):
         notes_service=None,
         timer_service=None,
         agent=None,
+        tts_service=None,
         on_live_preview: Optional[Callable[[dict], None]] = None,
         on_applied: Optional[Callable[[], None]] = None,
         on_open_chat: Optional[Callable[[], None]] = None,
@@ -286,6 +347,11 @@ class SettingsDialog(QDialog):
         self.notes = notes_service
         self.timers = timer_service
         self.agent = agent
+        self.tts = tts_service
+        self._owns_tts = False
+        if self.tts is None:
+            self.tts = TTSService(config=config)
+            self._owns_tts = True
         self._on_live_preview = on_live_preview
         self._on_applied = on_applied
         self._on_open_chat = on_open_chat
@@ -294,15 +360,19 @@ class SettingsDialog(QDialog):
         self._initial_snapshot = copy.deepcopy(getattr(config, "data", {}))
         self._theme_name = str(config.get("theme", "snow_blue") or "snow_blue")
         self._provider = str(config.get("llm_provider", "ollama") or "ollama").lower()
+        self._tts_provider = str(config.get("tts_provider", "gpt_sovits") or "gpt_sovits").lower()
         self._saved_committed = False
         self._probe_worker: Optional[_ProbeWorker] = None
         self._campus_worker: Optional[_CampusTestWorker] = None
+        self._tts_test_worker: Optional[_TTSTestWorker] = None
+        self._gsv_worker: Optional[_GSVActionWorker] = None
 
         self._switches: list[ToggleSwitch] = []
         self._inset_groups: list[InsetGroup] = []
         self._segments: list[SegmentedControl] = []
         self._scroll_areas: list[QScrollArea] = []
         self._action_cards: list[_ActionCard] = []
+        self._emo_ref_cards: list[tuple[QFrame, QPushButton]] = []
         self._skill_switches: dict[str, ToggleSwitch] = {}
         self._selected_action: str = ""
         self._active_category: str = "全部"
@@ -318,7 +388,7 @@ class SettingsDialog(QDialog):
         self._build_ui()
         self._load_values()
         self._apply_theme(self._theme_name)
-        self.switch_tab(max(0, min(4, int(initial_tab))))
+        self.switch_tab(max(0, min(5, int(initial_tab))))
 
         self._notes_bus_handler = lambda **kw: self._refresh_notes_ui()
         bus.on(EVENT_NOTES_UPDATED, self._notes_bus_handler)
@@ -475,8 +545,9 @@ class SettingsDialog(QDialog):
             ("sliders", "外观与窗口", 0),
             ("sparkles", "动作剧场", 1),
             ("cpu", "AI 模型与人设", 2),
-            ("grid", "技能与快捷", 3),
-            ("calendar", "日历与便签", 4),
+            ("volume", "语音与播报", 3),
+            ("grid", "技能与快捷", 4),
+            ("calendar", "日历与便签", 5),
         ]
         self._nav_buttons: list[tuple[str, QPushButton]] = []
         for icon_name, text, idx in self._nav_defs:
@@ -493,7 +564,7 @@ class SettingsDialog(QDialog):
         self.btn_open_chat.clicked.connect(self._trigger_open_chat_window)
         sb_lay.addWidget(self.btn_open_chat)
         sb_lay.addSpacing(6)
-        ver_lbl = QLabel("Mashiro · v2.5", sidebar)
+        ver_lbl = QLabel("Mashiro · v2.6", sidebar)
         ver_lbl.setProperty("class", "Muted")
         ver_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         sb_lay.addWidget(ver_lbl)
@@ -508,6 +579,7 @@ class SettingsDialog(QDialog):
         self.stack.addWidget(self._build_appearance_tab())
         self.stack.addWidget(self._build_theater_tab())
         self.stack.addWidget(self._build_ai_tab())
+        self.stack.addWidget(self._build_tts_tab())
         self.stack.addWidget(self._build_skills_tab())
         self.stack.addWidget(self._build_notes_tab())
         right_col.addWidget(self.stack, 1)
@@ -873,7 +945,319 @@ class SettingsDialog(QDialog):
         return self._wrap_scroll(page)
 
     # ================================================================
-    # Tab 4: 技能与快捷
+    # Tab 4: 语音与播报（双后端流式 TTS + 真白 8 种情绪语音库）
+    # ================================================================
+    def _build_tts_tab(self) -> QScrollArea:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(24, 20, 24, 20)
+        lay.setSpacing(12)
+
+        self._add_page_header(
+            lay,
+            "语音与播报",
+            "为真白接入本地 GPT-SoVITS 真白原声流式合成，或按需切换云端 Gemini / OpenAI 兼容 TTS。",
+        )
+
+        # 1. 基础开关与播报场景
+        self._add_group_title(lay, "总开关与语音体验")
+        grp_base = self._make_inset_group()
+        self.sw_tts_enabled = self._add_toggle_row(
+            grp_base,
+            "开启真白语音播报",
+            "关闭后零显存、零网络开销，可随时从对话窗或右键浮盘一键开关",
+        )
+
+        self.seg_tts_provider = SegmentedControl(
+            [
+                ("本地 GPT-SoVITS", "gpt_sovits"),
+                ("Gemini Flash TTS", "gemini"),
+                ("OpenAI 兼容 API", "openai"),
+            ],
+            "gpt_sovits",
+            theme=get_theme(self._theme_name),
+            parent=page,
+        )
+        self.seg_tts_provider.changed.connect(lambda v: self._select_tts_provider(str(v)))
+        self._segments.append(self.seg_tts_provider)
+        self._add_control_row(grp_base, "语音合成引擎", self.seg_tts_provider)
+
+        self.seg_tts_lang = SegmentedControl(
+            list(TTS_LANGUAGES),
+            "zh",
+            theme=get_theme(self._theme_name),
+            parent=page,
+        )
+        self._segments.append(self.seg_tts_lang)
+        self._add_control_row(grp_base, "语音播报语言", self.seg_tts_lang)
+
+        self.sw_tts_translate = self._add_toggle_row(
+            grp_base,
+            "跨语言自动意译朗读",
+            "选日语或英语时，自动把技能回执与提醒意译成目标语言朗读",
+        )
+        self.sw_tts_bilingual = self._add_toggle_row(
+            grp_base,
+            "日/英语音回复显示双语对照",
+            "语音选为日本語或 English 时，气泡与对话窗口同时展示目标语原文与中文翻译，语音仅朗读目标语",
+        )
+
+        self.sld_tts_vol, _ = self._add_slider_row(grp_base, "朗读音量", 0, 100, lambda v: f"{v}%")
+        self.sld_tts_vol.valueChanged.connect(lambda v: self.tts.player.set_volume(int(v)))
+
+        self.sld_tts_speed, _ = self._add_slider_row(grp_base, "语速倍率", 70, 140, lambda v: f"{v / 100:.2f}x")
+
+        self.sw_tts_reply = self._add_toggle_row(
+            grp_base,
+            "自动朗读对话回复",
+            "发消息给真白后边生成边开口回复，发送新消息自动打断旧语音",
+        )
+        self.sw_tts_reminder = self._add_toggle_row(
+            grp_base,
+            "日程提醒与番茄钟播报",
+            "待办到点或专注计时结束时，用温柔语气语音提醒你",
+        )
+        self.sw_tts_bubble = self._add_toggle_row(
+            grp_base,
+            "日常被动状态气泡也朗读",
+            "默认关闭，开启后戳真白或自主切换动作弹气泡时也会开口说话",
+        )
+        self.sw_tts_emotion = self._add_toggle_row(
+            grp_base,
+            "按情绪自动切换语气",
+            "自动根据真白回复语义与当前状态，在 8 种情绪参考语音间智能切换",
+        )
+        self.seg_tts_emo_style = SegmentedControl(
+            list(TTS_EMOTION_STYLES),
+            "balanced",
+            theme=get_theme(self._theme_name),
+            parent=page,
+        )
+        self._segments.append(self.seg_tts_emo_style)
+        self._add_control_row(grp_base, "情绪表达风格", self.seg_tts_emo_style)
+        self.sw_tts_cache = self._add_toggle_row(
+            grp_base,
+            "常用短句本地 WAV 缓存",
+            "45 字以内的问候、提醒与工具回复命中缓存 <20ms 秒播，无需重复推理",
+        )
+        lay.addWidget(grp_base)
+
+        # 2. 引擎专属配置（三选一动态显隐）
+        self._add_group_title(lay, "引擎参数与连通测试")
+
+        # 2A. 本地 GPT-SoVITS 面板
+        self.panel_tts_gsv = self._make_inset_group()
+        self.ed_gsv_url = QLineEdit(page)
+        self.ed_gsv_url.setPlaceholderText("http://127.0.0.1:9880")
+        self._add_control_row(self.panel_tts_gsv, "本地服务地址", self.ed_gsv_url)
+
+        w_groot, l_groot = self._make_row_widget()
+        lbl_gr = QLabel("GPT-SoVITS 目录", w_groot)
+        lbl_gr.setFixedWidth(156)
+        self.ed_gsv_root = QLineEdit(w_groot)
+        self.ed_gsv_root.setPlaceholderText(r"D:\GPT-SoVITS\GPT-SoVITS-v2pro-20261006nvidia50x0")
+        self.btn_browse_gsv = QPushButton(" 浏览", w_groot)
+        self.btn_browse_gsv.setProperty("class", "SoftBtn")
+        self.btn_browse_gsv.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_browse_gsv.clicked.connect(self._browse_gsv_root)
+        l_groot.addWidget(lbl_gr)
+        l_groot.addWidget(self.ed_gsv_root, 1)
+        l_groot.addWidget(self.btn_browse_gsv)
+        self.panel_tts_gsv.add_row(w_groot)
+
+        self.ed_gsv_gpt = QLineEdit(page)
+        self.ed_gsv_gpt.setPlaceholderText("GPT_weights_v5turbo/mashiro-e15.ckpt")
+        self._add_control_row(self.panel_tts_gsv, "GPT 权重路径", self.ed_gsv_gpt)
+
+        self.ed_gsv_sovits = QLineEdit(page)
+        self.ed_gsv_sovits.setPlaceholderText("SoVITS_weights_v5turbo/mashiro_e4_s3212_l32.pth")
+        self._add_control_row(self.panel_tts_gsv, "SoVITS 权重路径", self.ed_gsv_sovits)
+
+        self.seg_gsv_stream = SegmentedControl(
+            [("按句高音质流式 (推荐)", 1), ("块流式", 2), ("整段非流式", 0)],
+            1,
+            theme=get_theme(self._theme_name),
+            parent=page,
+        )
+        self._segments.append(self.seg_gsv_stream)
+        self._add_control_row(self.panel_tts_gsv, "流式推理模式", self.seg_gsv_stream)
+
+        self.sw_gsv_autostart = self._add_toggle_row(
+            self.panel_tts_gsv,
+            "启动桌宠时后台自动拉起本地服务",
+            "会常驻约 8 GB 提交内存与 2.4 GB 显存；建议关闭，改用下方的「按需唤醒 + 空闲自动休眠」",
+        )
+        self.sw_gsv_on_demand = self._add_toggle_row(
+            self.panel_tts_gsv,
+            "休眠或未启动时，说话自动按需唤醒",
+            "推荐开启：平时不占内存与显存，真白需要开口说话时自动后台拉起本地语音服务",
+        )
+        self.seg_gsv_idle_unload = SegmentedControl(
+            list(TTS_GSV_IDLE_OPTIONS),
+            15,
+            theme=get_theme(self._theme_name),
+            parent=page,
+        )
+        self._segments.append(self.seg_gsv_idle_unload)
+        self._add_control_row(self.panel_tts_gsv, "空闲自动休眠释放内存", self.seg_gsv_idle_unload)
+
+        w_gsv_act, l_gsv_act = self._make_row_widget()
+        self.btn_gsv_start = QPushButton(" 启动本地服务", w_gsv_act)
+        self.btn_gsv_start.setProperty("class", "PrimaryBtn")
+        self.btn_gsv_start.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_gsv_start.clicked.connect(lambda: self._run_gsv_action("start"))
+
+        self.btn_gsv_stop = QPushButton("停止并释放内存/显存", w_gsv_act)
+        self.btn_gsv_stop.setProperty("class", "SoftBtn")
+        self.btn_gsv_stop.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_gsv_stop.clicked.connect(lambda: self._run_gsv_action("stop"))
+
+        l_gsv_act.addWidget(self.btn_gsv_start)
+        l_gsv_act.addWidget(self.btn_gsv_stop)
+        l_gsv_act.addStretch(1)
+        self.panel_tts_gsv.add_row(w_gsv_act)
+        lay.addWidget(self.panel_tts_gsv)
+
+        # 2B. 云端 Gemini Flash TTS 面板
+        self.panel_tts_gemini = self._make_inset_group()
+        w_gk, l_gk = self._make_row_widget()
+        lbl_gk = QLabel("Gemini API Key", w_gk)
+        lbl_gk.setFixedWidth(156)
+        self.ed_gem_key = QLineEdit(w_gk)
+        self.ed_gem_key.setEchoMode(QLineEdit.EchoMode.Password)
+        self.ed_gem_key.setPlaceholderText("Google AI Studio Key（可用 Pro 每月 $10 额度或免费层）")
+        self.btn_toggle_gem_key = QPushButton("", w_gk)
+        self.btn_toggle_gem_key.setProperty("class", "SoftBtn")
+        self.btn_toggle_gem_key.setFixedSize(36, 32)
+        self.btn_toggle_gem_key.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_toggle_gem_key.clicked.connect(self._toggle_gem_key_visibility)
+        l_gk.addWidget(lbl_gk)
+        l_gk.addWidget(self.ed_gem_key, 1)
+        l_gk.addWidget(self.btn_toggle_gem_key)
+        self.panel_tts_gemini.add_row(w_gk)
+
+        self.cmb_gem_model = QComboBox(page)
+        self.cmb_gem_model.setEditable(True)
+        for gm in ("gemini-2.5-flash-preview-tts", "gemini-3.8-flash-tts", "gemini-3.8-flash-lite-tts"):
+            self.cmb_gem_model.addItem(gm)
+        self._add_control_row(self.panel_tts_gemini, "TTS 模型名称", self.cmb_gem_model)
+
+        self.cmb_gem_voice = QComboBox(page)
+        for v_code, v_label in GEMINI_VOICES:
+            self.cmb_gem_voice.addItem(v_label, v_code)
+        self._add_control_row(self.panel_tts_gemini, "预设人声", self.cmb_gem_voice)
+
+        self.ed_gem_url = QLineEdit(page)
+        self.ed_gem_url.setPlaceholderText("https://generativelanguage.googleapis.com")
+        self._add_control_row(self.panel_tts_gemini, "API 地址（支持反代）", self.ed_gem_url)
+        lay.addWidget(self.panel_tts_gemini)
+
+        # 2C. 通用 OpenAI 兼容 TTS 面板
+        self.panel_tts_openai = self._make_inset_group()
+        self.ed_oai_tts_url = QLineEdit(page)
+        self.ed_oai_tts_url.setPlaceholderText("https://api.siliconflow.cn/v1 或自建 Edge/Fish 兼容代理")
+        self._add_control_row(self.panel_tts_openai, "兼容接口 Base URL", self.ed_oai_tts_url)
+
+        self.ed_oai_tts_key = QLineEdit(page)
+        self.ed_oai_tts_key.setEchoMode(QLineEdit.EchoMode.Password)
+        self.ed_oai_tts_key.setPlaceholderText("sk-...（本地免鉴权代理可留空）")
+        self._add_control_row(self.panel_tts_openai, "API Key", self.ed_oai_tts_key)
+
+        self.ed_oai_tts_model = QLineEdit(page)
+        self.ed_oai_tts_model.setPlaceholderText("tts-1 / FunAudioLLM/CosyVoice2-0.5B")
+        self._add_control_row(self.panel_tts_openai, "模型名称", self.ed_oai_tts_model)
+
+        self.ed_oai_tts_voice = QLineEdit(page)
+        self.ed_oai_tts_voice.setPlaceholderText("nova / alloy / 自定义音色 ID")
+        self._add_control_row(self.panel_tts_openai, "音色名称", self.ed_oai_tts_voice)
+        lay.addWidget(self.panel_tts_openai)
+
+        # 统一连通测试 & 实时合成试听条
+        grp_test = self._make_inset_group()
+        w_tt, l_tt = self._make_row_widget()
+        self.btn_tts_test = QPushButton(" 测试语音连接", w_tt)
+        self.btn_tts_test.setProperty("class", "SoftBtn")
+        self.btn_tts_test.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_tts_test.clicked.connect(self._test_tts_connection)
+
+        self.btn_tts_sample = QPushButton(" 合成一句试听", w_tt)
+        self.btn_tts_sample.setProperty("class", "SoftBtn")
+        self.btn_tts_sample.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_tts_sample.clicked.connect(self._play_tts_sample)
+
+        self.btn_tts_stop = QPushButton("停止播放", w_tt)
+        self.btn_tts_stop.setProperty("class", "SoftBtn")
+        self.btn_tts_stop.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_tts_stop.clicked.connect(lambda: self.tts.stop())
+
+        self.lbl_tts_status = QLabel("提示：先开启开关或测试连接，保存后立即生效。", w_tt)
+        self.lbl_tts_status.setProperty("class", "Muted")
+        self.lbl_tts_status.setWordWrap(True)
+
+        l_tt.addWidget(self.btn_tts_test)
+        l_tt.addWidget(self.btn_tts_sample)
+        l_tt.addWidget(self.btn_tts_stop)
+        l_tt.addWidget(self.lbl_tts_status, 1)
+        grp_test.add_row(w_tt)
+        lay.addWidget(grp_test)
+
+        # 3. 真白 8 种情绪参考语音库（一键试听原声 + 缓存管理）
+        self._add_group_title(lay, "真白情绪参考语音库（实听精选 · 点击可试听原声）")
+        emo_container = QWidget(page)
+        emo_grid = QGridLayout(emo_container)
+        emo_grid.setContentsMargins(0, 0, 0, 0)
+        emo_grid.setHorizontalSpacing(8)
+        emo_grid.setVerticalSpacing(8)
+        self._emo_ref_cards = []
+        emos = self.tts.ref_bank.list_emotions()
+        for idx_e, em in enumerate(emos):
+            card = QFrame(emo_container)
+            card.setObjectName("EmoRefCard")
+            cl = QHBoxLayout(card)
+            cl.setContentsMargins(10, 8, 8, 8)
+            cl.setSpacing(6)
+            col = QVBoxLayout()
+            col.setSpacing(1)
+            t_l = QLabel(f"{em['label']} ({em['emotion']})", card)
+            t_l.setFont(QFont("Microsoft YaHei", 9.2, QFont.Weight.Bold))
+            dur_s = f"{em['duration']:.1f}s" if em.get("exists") else "缺失"
+            s_l = QLabel(f"{em['file']} · {dur_s}", card)
+            s_l.setProperty("class", "Muted")
+            s_l.setFont(QFont("Microsoft YaHei", 8.0))
+            col.addWidget(t_l)
+            col.addWidget(s_l)
+            card.setToolTip(f"参考台词（{em.get('lang', 'ja')}）：{em.get('text', '')}")
+
+            btn_aud = QPushButton(" 试听", card)
+            btn_aud.setProperty("class", "ChipBtn")
+            btn_aud.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn_aud.setEnabled(bool(em.get("exists")))
+            btn_aud.clicked.connect(lambda _=False, ek=em["emotion"]: self._audition_emotion_ref(ek))
+
+            cl.addLayout(col, 1)
+            cl.addWidget(btn_aud)
+            emo_grid.addWidget(card, idx_e // 2, idx_e % 2)
+            self._emo_ref_cards.append((card, btn_aud))
+        lay.addWidget(emo_container)
+
+        grp_cache = self._make_inset_group()
+        w_cc, l_cc = self._make_row_widget()
+        self.lbl_tts_cache_info = QLabel("语音缓存：0 条 · 0 KB", w_cc)
+        self.lbl_tts_cache_info.setProperty("class", "Muted")
+        self.btn_clear_tts_cache = QPushButton(" 清空语音缓存", w_cc)
+        self.btn_clear_tts_cache.setProperty("class", "SoftBtn")
+        self.btn_clear_tts_cache.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_clear_tts_cache.clicked.connect(self._clear_tts_cache)
+        l_cc.addWidget(self.lbl_tts_cache_info, 1)
+        l_cc.addWidget(self.btn_clear_tts_cache)
+        grp_cache.add_row(w_cc)
+        lay.addWidget(grp_cache)
+
+        lay.addStretch(1)
+        return self._wrap_scroll(page)
+
+    # ================================================================
+    # Tab 5: 技能与快捷
     # ================================================================
     def _build_skills_tab(self) -> QScrollArea:
         page = QWidget()
@@ -1279,6 +1663,51 @@ class SettingsDialog(QDialog):
         idx_tr = self.cmb_todo_remind.findData(todo_mins)
         self.cmb_todo_remind.setCurrentIndex(idx_tr if idx_tr >= 0 else 0)
 
+        # ---- Tab 4: 语音与播报 ----
+        self.sw_tts_enabled.setChecked(bool(c.get("tts_enabled", False)))
+        tprov = str(c.get("tts_provider", "gpt_sovits") or "gpt_sovits").lower()
+        if tprov not in ("gpt_sovits", "gemini", "openai"):
+            tprov = "gpt_sovits"
+        self.seg_tts_provider.setValue(tprov)
+        self._select_tts_provider(tprov)
+        self.seg_tts_lang.setValue(normalize_tts_language(str(c.get("tts_language", "zh") or "zh")))
+        self.sw_tts_translate.setChecked(bool(c.get("tts_auto_translate", True)))
+        self.sw_tts_bilingual.setChecked(bool(c.get("tts_bilingual_text", True)))
+        self.sld_tts_vol.setValue(max(0, min(100, int(c.get("tts_volume", 85) if c.get("tts_volume") is not None else 85))))
+        self.sld_tts_speed.setValue(max(70, min(140, int(round(float(c.get("tts_speed", 1.0) or 1.0) * 100)))))
+        self.sw_tts_reply.setChecked(bool(c.get("tts_auto_speak_reply", True)))
+        self.sw_tts_reminder.setChecked(bool(c.get("tts_auto_speak_reminder", True)))
+        self.sw_tts_bubble.setChecked(bool(c.get("tts_auto_speak_bubble", False)))
+        self.sw_tts_emotion.setChecked(bool(c.get("tts_emotion_mapping", True)))
+        emo_st = str(c.get("tts_emotion_style", "balanced") or "balanced").lower()
+        self.seg_tts_emo_style.setValue(emo_st if emo_st in ("balanced", "expressive", "neutral_only") else "balanced")
+        self.sw_tts_cache.setChecked(bool(c.get("tts_cache_enabled", True)))
+
+        self.ed_gsv_url.setText(str(c.get("tts_gsv_url", "http://127.0.0.1:9880") or "http://127.0.0.1:9880"))
+        self.ed_gsv_root.setText(str(c.get("tts_gsv_root", "") or ""))
+        self.ed_gsv_gpt.setText(str(c.get("tts_gsv_gpt_weights", "") or ""))
+        self.ed_gsv_sovits.setText(str(c.get("tts_gsv_sovits_weights", "") or ""))
+        sm = int(c.get("tts_gsv_streaming_mode", 1) if c.get("tts_gsv_streaming_mode") is not None else 1)
+        self.seg_gsv_stream.setValue(sm if sm in (0, 1, 2) else 1)
+        self.sw_gsv_autostart.setChecked(bool(c.get("tts_gsv_auto_start", False)))
+        self.sw_gsv_on_demand.setChecked(True if c.get("tts_gsv_on_demand_wake") is None else bool(c.get("tts_gsv_on_demand_wake")))
+        idle_m = int(c.get("tts_gsv_idle_unload_minutes") if c.get("tts_gsv_idle_unload_minutes") is not None else 15)
+        valid_idle = {v for _, v in TTS_GSV_IDLE_OPTIONS}
+        self.seg_gsv_idle_unload.setValue(idle_m if idle_m in valid_idle else 15)
+
+        self.ed_gem_key.setText(str(c.get("tts_gemini_api_key", "") or ""))
+        self.cmb_gem_model.setCurrentText(str(c.get("tts_gemini_model", "gemini-2.5-flash-preview-tts") or "gemini-2.5-flash-preview-tts"))
+        gv = str(c.get("tts_gemini_voice", "Aoede") or "Aoede")
+        idx_gv = self.cmb_gem_voice.findData(gv)
+        self.cmb_gem_voice.setCurrentIndex(idx_gv if idx_gv >= 0 else 0)
+        self.ed_gem_url.setText(str(c.get("tts_gemini_base_url", "https://generativelanguage.googleapis.com") or "https://generativelanguage.googleapis.com"))
+
+        self.ed_oai_tts_url.setText(str(c.get("tts_openai_base_url", "") or ""))
+        self.ed_oai_tts_key.setText(str(c.get("tts_openai_api_key", "") or ""))
+        self.ed_oai_tts_model.setText(str(c.get("tts_openai_model", "tts-1") or "tts-1"))
+        self.ed_oai_tts_voice.setText(str(c.get("tts_openai_voice", "nova") or "nova"))
+        self._refresh_tts_cache_label()
+
         self._refresh_notes_ui()
         self._refresh_timers_ui()
 
@@ -1358,6 +1787,18 @@ class SettingsDialog(QDialog):
         self.btn_browse_browser.setIcon(make_icon("folder", t["text"], 14))
         self.btn_add_note.setIcon(make_icon("plus", "#FFFFFF", 14))
         self.btn_open_dir.setIcon(make_icon("folder", t["text"], 14))
+        if hasattr(self, "btn_browse_gsv"):
+            self.btn_browse_gsv.setIcon(make_icon("folder", t["text"], 14))
+            self.btn_toggle_gem_key.setIcon(make_icon("eye", t["text_muted"], 14))
+            self.btn_gsv_start.setIcon(make_icon("play", "#FFFFFF", 13))
+            self.btn_tts_test.setIcon(make_icon("search", t["text"], 14))
+            self.btn_tts_sample.setIcon(make_icon("volume", t["accent"], 14))
+            self.btn_clear_tts_cache.setIcon(make_icon("trash", t["text_muted"], 14))
+            for card, btn_aud in self._emo_ref_cards:
+                card.setStyleSheet(
+                    f"QFrame#EmoRefCard {{ background: {t['card']}; border: 1px solid {t['border']}; border-radius: 9px; }}"
+                )
+                btn_aud.setIcon(make_icon("play", t["accent"], 12))
 
         cur_tab = self.stack.currentIndex() if hasattr(self, "stack") else 0
         for i, (icon_name, btn) in enumerate(self._nav_buttons):
@@ -1489,6 +1930,122 @@ class SettingsDialog(QDialog):
             if folder not in cur:
                 cur.append(folder)
                 self.ed_extra_dirs.setPlainText("\n".join(cur))
+
+    # ================================================================
+    # Tab 4: 语音与播报交互逻辑
+    # ================================================================
+    def _select_tts_provider(self, provider: str):
+        self._tts_provider = str(provider or "gpt_sovits").lower()
+        self.panel_tts_gsv.setVisible(self._tts_provider == "gpt_sovits")
+        self.panel_tts_gemini.setVisible(self._tts_provider == "gemini")
+        self.panel_tts_openai.setVisible(self._tts_provider == "openai")
+
+    def _browse_gsv_root(self):
+        folder = QFileDialog.getExistingDirectory(self, "选择本地 GPT-SoVITS 目录")
+        if folder:
+            self.ed_gsv_root.setText(folder)
+
+    def _toggle_gem_key_visibility(self):
+        if self.ed_gem_key.echoMode() == QLineEdit.EchoMode.Password:
+            self.ed_gem_key.setEchoMode(QLineEdit.EchoMode.Normal)
+        else:
+            self.ed_gem_key.setEchoMode(QLineEdit.EchoMode.Password)
+
+    def _collect_tts_dict(self) -> dict:
+        return {
+            "tts_enabled": self.sw_tts_enabled.isChecked(),
+            "tts_provider": self._tts_provider,
+            "tts_language": normalize_tts_language(str(self.seg_tts_lang.value() or "zh")),
+            "tts_auto_translate": self.sw_tts_translate.isChecked(),
+            "tts_bilingual_text": self.sw_tts_bilingual.isChecked(),
+            "tts_volume": int(self.sld_tts_vol.value()),
+            "tts_speed": round(self.sld_tts_speed.value() / 100.0, 2),
+            "tts_auto_speak_reply": self.sw_tts_reply.isChecked(),
+            "tts_auto_speak_reminder": self.sw_tts_reminder.isChecked(),
+            "tts_auto_speak_bubble": self.sw_tts_bubble.isChecked(),
+            "tts_emotion_mapping": self.sw_tts_emotion.isChecked(),
+            "tts_emotion_style": str(self.seg_tts_emo_style.value() or "balanced"),
+            "tts_cache_enabled": self.sw_tts_cache.isChecked(),
+            "tts_gsv_url": self.ed_gsv_url.text().strip() or "http://127.0.0.1:9880",
+            "tts_gsv_root": self.ed_gsv_root.text().strip(),
+            "tts_gsv_gpt_weights": self.ed_gsv_gpt.text().strip(),
+            "tts_gsv_sovits_weights": self.ed_gsv_sovits.text().strip(),
+            "tts_gsv_streaming_mode": int(self.seg_gsv_stream.value() if self.seg_gsv_stream.value() is not None else 1),
+            "tts_gsv_auto_start": self.sw_gsv_autostart.isChecked(),
+            "tts_gsv_on_demand_wake": self.sw_gsv_on_demand.isChecked(),
+            "tts_gsv_idle_unload_minutes": int(
+                self.seg_gsv_idle_unload.value() if self.seg_gsv_idle_unload.value() is not None else 15
+            ),
+            "tts_gemini_api_key": self.ed_gem_key.text().strip(),
+            "tts_gemini_model": self.cmb_gem_model.currentText().strip() or "gemini-2.5-flash-preview-tts",
+            "tts_gemini_voice": str(self.cmb_gem_voice.currentData() or "Aoede"),
+            "tts_gemini_base_url": self.ed_gem_url.text().strip() or "https://generativelanguage.googleapis.com",
+            "tts_openai_base_url": self.ed_oai_tts_url.text().strip(),
+            "tts_openai_api_key": self.ed_oai_tts_key.text().strip(),
+            "tts_openai_model": self.ed_oai_tts_model.text().strip() or "tts-1",
+            "tts_openai_voice": self.ed_oai_tts_voice.text().strip() or "nova",
+        }
+
+    def _run_gsv_action(self, action: str):
+        if self._gsv_worker is not None and self._gsv_worker.isRunning():
+            return
+        self.btn_gsv_start.setEnabled(False)
+        self.btn_gsv_stop.setEnabled(False)
+        self.lbl_tts_status.setText("正在后台启动本地 GPT-SoVITS 并切换 v5turbo 权重（约 20 秒）…" if action == "start" else "正在停止本地服务…")
+        w = _GSVActionWorker(self.tts, action, self._collect_tts_dict(), parent=self)
+        w.done.connect(self._on_gsv_action_done)
+        w.finished.connect(lambda: setattr(self, "_gsv_worker", None))
+        self._gsv_worker = w
+        w.start()
+
+    def _on_gsv_action_done(self, ok: bool, msg: str):
+        self.btn_gsv_start.setEnabled(True)
+        self.btn_gsv_stop.setEnabled(True)
+        self.lbl_tts_status.setText(("[就绪] " if ok else "[失败] ") + msg)
+
+    def _test_tts_connection(self):
+        if self._tts_test_worker is not None and self._tts_test_worker.isRunning():
+            return
+        self.btn_tts_test.setEnabled(False)
+        self.lbl_tts_status.setText("正在检测语音服务状态…")
+        w = _TTSTestWorker(self.tts, self._collect_tts_dict(), parent=self)
+        w.done.connect(self._on_tts_test_done)
+        w.finished.connect(lambda: setattr(self, "_tts_test_worker", None))
+        self._tts_test_worker = w
+        w.start()
+
+    def _on_tts_test_done(self, ok: bool, msg: str):
+        self.btn_tts_test.setEnabled(True)
+        self.lbl_tts_status.setText(("[正常] " if ok else "[提示] ") + msg)
+
+    def _play_tts_sample(self):
+        draft = self._collect_tts_dict()
+        draft["tts_enabled"] = True
+        lang = draft["tts_language"]
+        self.tts.apply_config(draft)
+        sample = SAMPLE_SENTENCES.get(lang, SAMPLE_SENTENCES["zh"])
+        self.tts.speak(sample, emotion="happy", force=True, lang=lang)
+        lang_lbl = {"zh": "中文", "ja": "日本語", "en": "English"}.get(lang, lang)
+        self.lbl_tts_status.setText(f"正在以「{lang_lbl}」流式合成并播报真白试听句…")
+        QTimer.singleShot(3500, self._refresh_tts_cache_label)
+
+    def _audition_emotion_ref(self, emotion: str):
+        self.tts.player.set_volume(int(self.sld_tts_vol.value()))
+        ok = self.tts.preview_emotion_ref(emotion)
+        if ok:
+            self.lbl_tts_status.setText(f"正在试听真白「{emotion}」原声参考音频…")
+        else:
+            self.lbl_tts_status.setText(f"未找到情绪「{emotion}」的参考音频文件。")
+
+    def _refresh_tts_cache_label(self):
+        if hasattr(self, "lbl_tts_cache_info"):
+            cnt, kb = self.tts.cache_stats()
+            self.lbl_tts_cache_info.setText(f"短句本地缓存：{cnt} 条 · {kb} KB（命中即 0.02s 秒播）")
+
+    def _clear_tts_cache(self):
+        n = self.tts.clear_cache()
+        self._refresh_tts_cache_label()
+        self.lbl_tts_status.setText(f"已清理 {n} 条本地语音缓存。")
 
     # ================================================================
     # Tab 5 实时刷新（便签 + 计时器）
@@ -1731,6 +2288,7 @@ class SettingsDialog(QDialog):
             "disabled_skills": disabled_skills,
             "custom_apps": custom_apps,
             "extra_search_dirs": extra_dirs,
+            **self._collect_tts_dict(),
         }
 
     def _on_save_clicked(self):
@@ -1755,6 +2313,8 @@ class SettingsDialog(QDialog):
                     "opacity": self._initial_snapshot.get("opacity", 1.0),
                 }
             )
+        if not self._saved_committed and not self._owns_tts:
+            self.tts.apply_config(self.config)
         super().reject()
 
     def closeEvent(self, event):
@@ -1766,4 +2326,10 @@ class SettingsDialog(QDialog):
             self._probe_worker.wait(500)
         if self._campus_worker is not None and self._campus_worker.isRunning():
             self._campus_worker.wait(500)
+        if self._tts_test_worker is not None and self._tts_test_worker.isRunning():
+            self._tts_test_worker.wait(500)
+        if self._gsv_worker is not None and self._gsv_worker.isRunning():
+            self._gsv_worker.wait(500)
+        if self._owns_tts:
+            self.tts.shutdown()
         super().closeEvent(event)

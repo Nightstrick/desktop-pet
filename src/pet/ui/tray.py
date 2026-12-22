@@ -33,6 +33,7 @@ class Tray:
         on_settings=None,
         on_random_anim=None,
         on_campus_connect=None,
+        on_release_tts=None,
     ):
         self._on_toggle = on_toggle_visible
         self._on_quit = on_quit
@@ -44,6 +45,7 @@ class Tray:
         self._on_settings = on_settings
         self._on_random_anim = on_random_anim
         self._on_campus_connect = on_campus_connect
+        self._on_release_tts = on_release_tts
 
         self.icon = QSystemTrayIcon(make_icon(), parent_window)
         self.icon.setToolTip("真白 · DesktopPet")
@@ -73,6 +75,9 @@ class Tray:
         act_campus = QAction("连接校园网 (SNNU)", parent_window)
         act_campus.triggered.connect(self._campus_connect)
 
+        act_release_tts = QAction("释放语音内存 / 显存", parent_window)
+        act_release_tts.triggered.connect(self._release_tts)
+
         act_settings = QAction("偏好设置", parent_window)
         act_settings.triggered.connect(self._settings)
 
@@ -88,6 +93,7 @@ class Tray:
         menu.addAction(act_rand)
         menu.addAction(act_campus)
         menu.addSeparator()
+        menu.addAction(act_release_tts)
         menu.addAction(act_settings)
         menu.addSeparator()
         menu.addAction(act_quit)
@@ -173,6 +179,13 @@ class Tray:
                 self._on_campus_connect()
         except Exception as exc:
             log_swallowed("tray.campus_connect", exc)
+
+    def _release_tts(self):
+        try:
+            if callable(self._on_release_tts):
+                self._on_release_tts()
+        except Exception as exc:
+            log_swallowed("tray.release_tts", exc)
 
     def show(self):
         if not QSystemTrayIcon.isSystemTrayAvailable():

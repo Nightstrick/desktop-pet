@@ -1,7 +1,8 @@
 """DesktopPet 主程序装配器 —— 串联 24 动作状态机、自主生活、10 类通用技能、AI 大脑、热键、气泡与设置中心。"""
 import random
+import threading
 import time
-from PySide6.QtCore import QThread, QTimer, Signal
+from PySide6.QtCore import QObject, QThread, QTimer, Signal
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication
 
@@ -35,6 +36,7 @@ from pet.core.event_bus import (
     EVENT_TIMER_DONE,
     EVENT_TOGGLE_CHAT,
     EVENT_TOGGLE_VISIBLE,
+    EVENT_TTS_STATE,
 )
 from pet.core.logging import log, setup_logging
 from pet.core.state_machine import PetState, STATE_META, StateMachine, parse_pet_state
@@ -43,6 +45,7 @@ from pet.services.campus_net import connect_campus_network
 from pet.services.hotkey_service import HotkeyService
 from pet.services.notes_service import NotesService
 from pet.services.timer_service import TimerService
+from pet.services.tts_service import TTSService, normalize_tts_language
 from pet.skills.base import execute as run_skill
 from pet.ui.bubble import Bubble, ConfirmBubble
 from pet.ui.chat_input import ChatHistoryPopup, ChatInputBar
@@ -54,6 +57,13 @@ from pet.ui.screenshot_tool import PinnedScreenshotWidget, RegionCaptureOverlay
 from pet.ui.settings_dialog import SettingsDialog
 from pet.ui.timer_window import TimerWindow
 from pet.ui.tray import Tray
+
+
+class _TTSStateBridge(QObject):
+    """跨线程安全桥接：把 TTS 工作线程的阶段变更（synthesizing / playing / idle）与通知安全投递回 Qt 主线程。"""
+
+    changed = Signal(str, int, str, str, str)
+    notice = Signal(str)
 
 
 class _CampusConnectWorker(QThread):
@@ -104,17 +114,27 @@ class PetApp:
         self.chat_window.clear_requested.connect(self._on_clear_history)
         self.chat_window.open_notes_requested.connect(self.open_notes_window)
         self.chat_window.open_timer_requested.connect(self.open_timer_window)
+        self.chat_window.tts_toggled.connect(self.toggle_tts_enabled)
         self.chat_window.confirm_answered.connect(self._handle_confirm_button)
 
-        # 3. 后台服务（多倒计时、便签待办、全局热键）
+        # 3. 后台服务（多倒计时、便签待办、语音合成、全局热键）
         self.timer_service = TimerService(self.window)
         self.notes_service = NotesService()
+        self.tts = TTSService(config=self.config)
+        self._tts_bridge = _TTSStateBridge(self.window)
+        self._tts_bridge.changed.connect(self._on_tts_state_ui)
+        self._tts_bridge.notice.connect(lambda msg: self.show_bubble(msg, ms=4200))
+        self._pending_tts_bubble: dict | None = None
+        self._active_speech_req_id: int = 0
+        self._tts_bubble_guard = QTimer(self.window)
+        self._tts_bubble_guard.setSingleShot(True)
+        self._tts_bubble_guard.timeout.connect(self._on_tts_bubble_guard_timeout)
         self.notes_window = NotesWindow(
             notes_service=self.notes_service,
             timer_service=self.timer_service,
             config=self.config,
         )
-        self.notes_window.open_settings_requested.connect(lambda: self.open_settings_dialog(tab_index=4))
+        self.notes_window.open_settings_requested.connect(lambda: self.open_settings_dialog(tab_index=5))
         self.notes_window.open_timer_requested.connect(self.open_timer_window)
 
         self.timer_window = TimerWindow(timer_service=self.timer_service)
@@ -125,6 +145,8 @@ class PetApp:
         self.quick_menu.open_timer.connect(self.open_timer_window)
         self.quick_menu.start_region_screenshot.connect(self.start_region_screenshot)
         self.quick_menu.run_quick_skill.connect(lambda n, a: self._on_skill_event(run_skill=n, run_args=a))
+        self.quick_menu.toggle_tts.connect(self.set_tts_enabled)
+        self.quick_menu.cycle_tts_language.connect(self.set_tts_language)
         self.quick_menu.toggle_lock.connect(lambda locked: self._on_skill_event(set_lock=locked))
         self.quick_menu.open_settings.connect(lambda: self.open_settings_dialog())
         self.quick_menu.toggle_visible.connect(self.toggle_window)
@@ -200,6 +222,7 @@ class PetApp:
             on_settings=self.open_settings_dialog,
             on_random_anim=lambda: self.play_named_animation("random"),
             on_campus_connect=lambda: self.connect_campus_async(silent_if_online=False),
+            on_release_tts=self.release_tts_memory,
         )
         icon_pm = self.assets.get_icon_pixmap()
         if icon_pm is not None:
@@ -207,8 +230,10 @@ class PetApp:
 
         # 8. 接线、应用外观主题与恢复窗口位置
         self._wire_events()
+        self.tts.set_translator(self._translate_text_for_tts)
         self._apply_visual_settings(dict(self.config.data))
         self._update_ai_status_dot()
+        self._on_tts_state_ui("idle", 0, "", "", "")
         self.hotkey_service.register(str(self.config.get("global_hotkey", "Alt+Space") or "Alt+Space"))
         self._restore_position()
 
@@ -257,7 +282,9 @@ class PetApp:
                 self.chat_window.set_history(self.agent.display_history)
             self.tray.set_theme(tname)
         if "pet_name" in partial:
-            self.chat_window.set_pet_name(str(partial["pet_name"] or "真白"))
+            pname = str(partial["pet_name"] or "真白")
+            self.chat_window.set_pet_name(pname)
+            self.quick_menu.set_pet_name(pname)
         if "scale" in partial:
             self.window.set_scale(float(partial["scale"]))
             self._sync_popup_positions()
@@ -280,6 +307,8 @@ class PetApp:
         self.llm = create_llm(self.config)
         self.llm_online = self._probe_llm_online()
         self.agent.apply_config(self.llm, self.config)
+        self.tts.apply_config(self.config)
+        self._on_tts_state_ui("playing" if self.tts.is_speaking else "idle", self._active_speech_req_id, "", "", "")
         self._update_ai_status_dot()
         self.hotkey_service.register(str(self.config.get("global_hotkey", "Alt+Space") or "Alt+Space"))
         log.info("偏好设置已全部热更新生效")
@@ -305,6 +334,256 @@ class PetApp:
         bus.on(EVENT_ANIM_FINISHED, self._on_anim_finished)
         bus.on(EVENT_CHAT_HISTORY_UPDATED, self._on_history_updated)
         bus.on(EVENT_CONFIG_CHANGED, lambda **kw: self.apply_settings())
+        bus.on(
+            EVENT_TTS_STATE,
+            lambda phase="idle", req_id=0, emotion="", spoken_text="", lang="", **kw: self._tts_bridge.changed.emit(
+                str(phase or "idle"),
+                int(req_id or 0),
+                str(emotion or ""),
+                str(spoken_text or ""),
+                str(lang or ""),
+            ),
+        )
+
+    def _translate_text_for_tts(self, text: str, target_lang: str) -> str:
+        """在线大模型可用时，将中文回复意译成自然少女口语日语/英语供语音播报（气泡保留中文）。"""
+        if self.llm is None or not self.llm_online:
+            return ""
+        lang_desc = "自然可爱的二次元少女口语日语（仅输出日语台词本身，不要解释、不要罗马音或引号）" if target_lang == "ja" else "natural friendly spoken English (output only the spoken sentence, no quotes or notes)"
+        try:
+            import re as _re
+            raw = self.llm.chat(
+                [
+                    {"role": "system", "content": f"你是桌面宠物真白的语音意译助手。请把用户给的短句翻译成{lang_desc}。"},
+                    {"role": "user", "content": text},
+                ]
+            )
+            cleaned = _re.sub(r"<think>[\s\S]*?</think>", "", str(raw or "")).strip().strip("「」\"' ")
+            return cleaned
+        except Exception:
+            return ""
+
+    def speak_and_bubble(
+        self,
+        bubble_text: str,
+        *,
+        speak_text: str = "",
+        spoken_lang: str = "",
+        zh_text: str = "",
+        tts_emotion: str = "",
+        emotion: str = "",
+        state: str = "",
+        ms: int = 5500,
+        show_bubble: bool = True,
+        should_speak: bool = True,
+        interrupt: bool = True,
+    ):
+        """语音与气泡/动作严格同步：开启语音时待首包出声瞬间同步弹泡并常驻至播完后 1.8 秒。"""
+        has_bilingual = bool(speak_text and zh_text and speak_text.strip() != zh_text.strip())
+        bub_spoken = speak_text if has_bilingual else ""
+        bub_lang = spoken_lang if has_bilingual else ""
+        bub_zh = zh_text if has_bilingual else ""
+
+        if not should_speak or not self.tts.enabled:
+            if emotion:
+                self._trigger_emotion(emotion)
+            if show_bubble and bubble_text:
+                self.show_bubble(bubble_text, ms=ms, spoken_text=bub_spoken, spoken_lang=bub_lang, zh_text=bub_zh)
+            return
+
+        # 若本地 GPT-SoVITS 当前休眠或未启动：
+        # - 具备按需唤醒能力时，先立刻展示气泡文字不阻塞用户，同时后台自动唤醒语音模型后开声
+        # - 否则直接展示气泡并返回
+        provider = str(self.config.get("tts_provider", "gpt_sovits") or "gpt_sovits").lower()
+        need_cold_wake = False
+        if provider == "gpt_sovits" and not self.tts.is_local_gsv_running():
+            if not self.tts.can_auto_wake_local_gsv():
+                if emotion:
+                    self._trigger_emotion(emotion)
+                if show_bubble and bubble_text:
+                    self.show_bubble(bubble_text, ms=ms, spoken_text=bub_spoken, spoken_lang=bub_lang, zh_text=bub_zh)
+                return
+            need_cold_wake = True
+
+        req_id = self.tts.speak(
+            speak_text or bubble_text,
+            emotion=tts_emotion or "auto",
+            state=state or (emotion if emotion and emotion != "speaking" else ""),
+            interrupt=interrupt,
+        )
+        if req_id <= 0 or not show_bubble or not bubble_text:
+            if emotion:
+                self._trigger_emotion(emotion)
+            if show_bubble and bubble_text:
+                self.show_bubble(bubble_text, ms=ms, spoken_text=bub_spoken, spoken_lang=bub_lang, zh_text=bub_zh)
+            return
+
+        if need_cold_wake:
+            if emotion:
+                self._trigger_emotion(emotion)
+            self.show_bubble(bubble_text, ms=0, spoken_text=bub_spoken, spoken_lang=bub_lang, zh_text=bub_zh)
+            self._pending_tts_bubble = {
+                "req_id": req_id,
+                "text": bubble_text,
+                "spoken_text": bub_spoken,
+                "spoken_lang": bub_lang,
+                "zh_text": bub_zh,
+                "ms": ms,
+                "emotion": emotion,
+                "shown": True,
+            }
+            return
+
+        self._pending_tts_bubble = {
+            "req_id": req_id,
+            "text": bubble_text,
+            "spoken_text": bub_spoken,
+            "spoken_lang": bub_lang,
+            "zh_text": bub_zh,
+            "ms": ms,
+            "emotion": emotion,
+            "shown": False,
+        }
+        # 最长等待 3.6 秒兜底：正常流式 0.9s–1.8s 内就会由 phase='playing' 精准触发
+        self._tts_bubble_guard.start(3600)
+
+    def _on_tts_bubble_guard_timeout(self):
+        item = self._pending_tts_bubble
+        if item is not None and not item.get("shown"):
+            item["shown"] = True
+            if item.get("emotion"):
+                self._trigger_emotion(item["emotion"])
+            self.show_bubble(
+                item["text"],
+                ms=0,
+                spoken_text=item.get("spoken_text", ""),
+                spoken_lang=item.get("spoken_lang", ""),
+                zh_text=item.get("zh_text", ""),
+            )
+
+    def _on_tts_state_ui(self, phase: str, req_id: int, emotion: str, spoken_text: str = "", lang: str = ""):
+        speaking = phase == "playing"
+        self.chat_window.set_tts_state(self.tts.enabled, speaking)
+
+        if phase == "playing":
+            self._active_speech_req_id = req_id
+            item = self._pending_tts_bubble
+            if item is not None and item.get("req_id") == req_id:
+                self._tts_bubble_guard.stop()
+                # 若提醒/问候在 TTS 线程内自动意译成日/英语，且用户开启双语对照，则自动在气泡里拼上双语对照
+                if (
+                    bool(self.config.get("tts_bilingual_text", True))
+                    and lang in ("ja", "en")
+                    and spoken_text
+                    and not item.get("spoken_text")
+                    and spoken_text.strip() != str(item.get("text", "")).strip()
+                ):
+                    item["spoken_text"] = spoken_text.strip()
+                    item["spoken_lang"] = lang
+                    item["zh_text"] = item["text"]
+                if not item.get("shown"):
+                    item["shown"] = True
+                    if item.get("emotion"):
+                        self._trigger_emotion(item["emotion"])
+                    # 首包出声瞬间弹出气泡并锁定不提前消失
+                    self.show_bubble(
+                        item["text"],
+                        ms=0,
+                        spoken_text=item.get("spoken_text", ""),
+                        spoken_lang=item.get("spoken_lang", ""),
+                        zh_text=item.get("zh_text", ""),
+                    )
+                elif item.get("spoken_text") and item.get("zh_text"):
+                    # 若兜底超时先展示了单语，出声拿到译文后原地刷新为双语对照
+                    self.show_bubble(
+                        item["text"],
+                        ms=0,
+                        spoken_text=item.get("spoken_text", ""),
+                        spoken_lang=item.get("spoken_lang", ""),
+                        zh_text=item.get("zh_text", ""),
+                    )
+        elif phase == "idle":
+            item = self._pending_tts_bubble
+            if item is not None and (req_id == 0 or item.get("req_id") == req_id):
+                self._tts_bubble_guard.stop()
+                self._pending_tts_bubble = None
+                if not item.get("shown"):
+                    # 语音合成失败或被提前打断：仍及时展示文字气泡，避免丢消息
+                    if item.get("emotion"):
+                        self._trigger_emotion(item["emotion"])
+                    self.show_bubble(
+                        item["text"],
+                        ms=item.get("ms", 5000),
+                        spoken_text=item.get("spoken_text", ""),
+                        spoken_lang=item.get("spoken_lang", ""),
+                        zh_text=item.get("zh_text", ""),
+                    )
+                else:
+                    # 声音播报完毕：保持 1.8 秒柔和收尾再隐藏气泡
+                    self.bubble.release_speech_pin(1800)
+            elif req_id == 0 or req_id == self._active_speech_req_id:
+                self.bubble.release_speech_pin(1800)
+
+    def toggle_tts_enabled(self):
+        if self.tts.is_speaking:
+            self.tts.stop()
+            return
+        self.set_tts_enabled(not self.tts.enabled)
+
+    def release_tts_memory(self):
+        """一键休眠本地 GPT-SoVITS 并清理桌宠多余动画缓存，立刻释放提交内存与显存。"""
+        self.assets.trim_memory()
+
+        def _bg():
+            stopped = self.tts.stop_local_gsv(include_external=True)
+            msg = (
+                "🧹 已休眠本地语音服务并释放提交内存与显存（下次说话会自动按需唤醒）"
+                if stopped
+                else "🧹 已清理桌宠多余动画缓存（本地语音服务当前未运行）"
+            )
+            self._tts_bridge.notice.emit(msg)
+
+        threading.Thread(target=_bg, daemon=True, name="ReleaseTTSMemory").start()
+
+    def set_tts_language(self, lang: str):
+        code = normalize_tts_language(lang)
+        self.config.set("tts_language", code)
+        self.config.save()
+        self.tts.apply_config(self.config)
+        labels = {"zh": "中文", "ja": "日本語", "en": "English"}
+        extra = "（回复将自动提供双语对照）" if code in ("ja", "en") and bool(self.config.get("tts_bilingual_text", True)) else ""
+        self.show_bubble(f"🌐 真白语音语言已切换为「{labels.get(code, code)}」{extra}", ms=2800)
+
+    def set_tts_enabled(self, enabled: bool):
+        val = bool(enabled)
+        self.config.set("tts_enabled", val)
+        self.config.save()
+        self.tts.apply_config(self.config)
+        self._on_tts_state_ui("playing" if self.tts.is_speaking else "idle", self._active_speech_req_id, "", "", "")
+        if val:
+            provider = str(self.config.get("tts_provider", "gpt_sovits") or "gpt_sovits")
+            if provider == "gpt_sovits" and not self.tts.is_local_gsv_running():
+                self.show_bubble("🔊 已开启语音播报！正在后台准备本地真白语音引擎…", ms=3800)
+                threading.Thread(target=self.tts.start_local_gsv, daemon=True).start()
+            else:
+                self.show_bubble("🔊 真白语音播报已开启~", ms=2400)
+        else:
+            self._tts_bubble_guard.stop()
+            self._pending_tts_bubble = None
+            self.tts.stop()
+            self.bubble.release_speech_pin(1200)
+            self.show_bubble("🔇 真白已切回静音模式~", ms=2200)
+
+    def bring_to_front(self):
+        """当用户重复双击启动桌宠时，唤醒并置前当前已在运行的真白。"""
+        if not self.window.isVisible():
+            self._restore_position()
+            self.window.show()
+        self.window.raise_()
+        self.window.activateWindow()
+        self._sync_popup_positions()
+        self._trigger_emotion("wave")
+        self.show_bubble("真白已经在桌面上陪着主人啦~", ms=2800)
 
     def _on_drag_start(self, **kw):
         self.behavior.notify_activity()
@@ -404,7 +683,14 @@ class PetApp:
         self._emotion_reset_timer.stop()
         st, line = self.behavior.handle_poke()
         if line and bool(self.config.get("state_change_bubble", True)):
-            self.show_bubble(line, ms=2600)
+            self.speak_and_bubble(
+                line,
+                state=st.value,
+                ms=2600,
+                show_bubble=True,
+                should_speak=self.tts.should_speak_bubble(),
+                interrupt=False,
+            )
         if STATE_META.get(st, {}).get("loop") and st != PetState.IDLE:
             self._emotion_reset_timer.start(C.HAPPY_DURATION_MS)
 
@@ -422,6 +708,7 @@ class PetApp:
             self.notes_window.hide()
             self.timer_window.hide()
             self.quick_menu.hide()
+            self.assets.trim_memory()
             log.info("隐藏")
         else:
             self._restore_position()
@@ -502,20 +789,41 @@ class PetApp:
         if self.chat_bar.isVisible():
             self._position_chat_bar()
 
-    def show_bubble(self, text: str, ms: int = 4000):
+    def show_bubble(
+        self,
+        text: str,
+        ms: int = 4000,
+        *,
+        spoken_text: str = "",
+        spoken_lang: str = "",
+        zh_text: str = "",
+    ):
         if not text:
             return
-        self.bubble.show_text(text, ms)
+        self.bubble.show_text(
+            text,
+            ms,
+            spoken_text=spoken_text,
+            spoken_lang=spoken_lang,
+            zh_text=zh_text,
+        )
         self._position_bubble()
 
     def _on_timer_done(self, seconds: int, label: str = "倒计时", **kw):
         m, s = divmod(int(seconds), 60)
         time_text = f"{m} 分 {s} 秒" if m > 0 else f"{s} 秒"
         title = f"「{label}」" if label and label != "倒计时" else ""
-        self._trigger_emotion("excited")
         self.timer_window.refresh_ui()
-        self.show_bubble(f"⏰ 叮叮当！{title}{time_text} 倒计时结束啦！", ms=6500)
         self.tray.notify("桌宠闹钟提醒", f"主人，{title}{time_text} 的倒计时已经到点咯！")
+        self.speak_and_bubble(
+            f"⏰ 叮叮当！{title}{time_text} 倒计时结束啦！",
+            speak_text=f"主人，{title}{time_text}的倒计时结束啦，辛苦咯！",
+            emotion="excited",
+            state="timer_done",
+            ms=6500,
+            show_bubble=True,
+            should_speak=self.tts.should_speak_reminder(),
+        )
 
     # ---------- 对话输入、历史抽屉与设置中心 ----------
     def open_chat_dialog(self):
@@ -550,6 +858,8 @@ class PetApp:
             global_pos,
             locked=bool(self.config.get("lock_position", False)),
             anchor_rect=self.window.character_global_rect(),
+            tts_enabled=self.tts.enabled,
+            tts_language=self.tts.language,
         )
 
     def start_region_screenshot(self):
@@ -656,6 +966,9 @@ class PetApp:
     def _on_chat_submitted(self, user_msg: str):
         self.behavior.notify_activity()
         self.history_popup.hide()
+        self._tts_bubble_guard.stop()
+        self._pending_tts_bubble = None
+        self.tts.stop()
         if self._is_thinking:
             if not self.chat_window.isVisible():
                 self.show_bubble("等一下下嘛，我还在想刚才那个问题呢…💭", ms=2500)
@@ -689,12 +1002,23 @@ class PetApp:
                 self._position_confirm_bubble()
             return
 
-        if resp.emotion:
-            self._trigger_emotion(resp.emotion)
-        else:
+        if not resp.emotion:
             self._return_to_idle_if_temp()
-        if resp.text and not self.chat_window.isVisible():
-            self.show_bubble(resp.text, ms=5500)
+        if resp.text:
+            self.speak_and_bubble(
+                resp.text,
+                speak_text=resp.spoken_text or resp.text,
+                spoken_lang=resp.spoken_lang,
+                zh_text=resp.zh_text,
+                tts_emotion=resp.tts_emotion,
+                emotion=resp.emotion or "",
+                state=resp.tts_emotion or (resp.emotion if resp.emotion and resp.emotion != "speaking" else ""),
+                ms=5500,
+                show_bubble=not self.chat_window.isVisible(),
+                should_speak=self.tts.should_speak_reply(),
+            )
+        elif resp.emotion:
+            self._trigger_emotion(resp.emotion)
 
     def _handle_confirm_button(self, approved: bool):
         self.chat_window.hide_confirm()
@@ -702,9 +1026,18 @@ class PetApp:
             resp = self.agent.confirm_pending(False)
             self.history_popup.set_history(self.agent.display_history)
             self.chat_window.set_history(self.agent.display_history)
-            self._trigger_emotion(resp.emotion)
-            if not self.chat_window.isVisible():
-                self.show_bubble(resp.text, ms=3500)
+            self.speak_and_bubble(
+                resp.text,
+                speak_text=resp.spoken_text or resp.text,
+                spoken_lang=resp.spoken_lang,
+                zh_text=resp.zh_text,
+                tts_emotion=resp.tts_emotion or "neutral",
+                emotion=resp.emotion or "",
+                state=resp.tts_emotion or "neutral",
+                ms=3500,
+                show_bubble=not self.chat_window.isVisible(),
+                should_speak=self.tts.should_speak_reply(),
+            )
             return
         if self._is_thinking:
             return
@@ -731,6 +1064,7 @@ class PetApp:
             notes_service=self.notes_service,
             timer_service=self.timer_service,
             agent=self.agent,
+            tts_service=self.tts,
             on_live_preview=self._apply_visual_settings,
             on_applied=self.apply_settings,
             on_open_chat=self.open_chat_window,
@@ -749,9 +1083,16 @@ class PetApp:
         if due_items:
             lines = [f"⏰ 待办提醒：{it['content']}" for it in due_items]
             msg = "\n".join(lines)
-            self._trigger_emotion("excited")
-            self.show_bubble(msg, ms=9500)
             self.tray.notify("真白 · 待办提醒", "；".join(it["content"] for it in due_items))
+            self.speak_and_bubble(
+                msg,
+                speak_text="主人，待办提醒时间到啦：" + "；".join(it["content"] for it in due_items),
+                emotion="excited",
+                state="reminder",
+                ms=9500,
+                show_bubble=True,
+                should_speak=self.tts.should_speak_reminder(),
+            )
             if self._settings_dlg is not None and self._settings_dlg.isVisible():
                 self._settings_dlg.refresh_notes()
             if not self.confirm_bubble.isVisible() and self.agent._pending_dangerous_action is None:
@@ -840,13 +1181,30 @@ class PetApp:
         self._last_wall_ts = time.time()
         self._wake_timer.start()
         self.assets.preload_background()
+        if (
+            self.tts.enabled
+            and str(self.config.get("tts_provider", "gpt_sovits") or "gpt_sovits") == "gpt_sovits"
+            and bool(self.config.get("tts_gsv_auto_start", False))
+        ):
+            threading.Thread(target=self.tts.start_local_gsv, daemon=True, name="AutoStartGSV").start()
         if bool(self.config.get("startup_greeting", True)):
             pet_name = str(self.config.get("pet_name", "真白") or "真白")
             QTimer.singleShot(350, lambda: self._play_startup_greeting(pet_name))
 
     def _play_startup_greeting(self, pet_name: str):
-        self._trigger_emotion("wave")
-        self.show_bubble(f"嗨嗨~ {pet_name} 上班陪伴主人啦！双击我可以对话或安排任务哦", ms=4500)
+        greet = f"嗨嗨~ {pet_name} 上班陪伴主人啦！双击我可以对话或安排任务哦"
+        can_speak = self.tts.should_speak_reply() and (
+            str(self.config.get("tts_provider", "gpt_sovits")) != "gpt_sovits" or self.tts.is_local_gsv_running()
+        )
+        self.speak_and_bubble(
+            greet,
+            speak_text=f"嗨嗨，{pet_name}上班陪伴主人啦！",
+            emotion="wave",
+            state="happy",
+            ms=4500,
+            show_bubble=True,
+            should_speak=can_speak,
+        )
 
     def quit(self):
         log.info("退出")
@@ -859,6 +1217,7 @@ class PetApp:
         if self._campus_worker is not None and self._campus_worker.isRunning():
             self._campus_worker.wait(1500)
         self.hotkey_service.unregister()
+        self.tts.shutdown()
         self.assets.shutdown()
         if self._worker is not None and self._worker.isRunning():
             self._worker.wait(1500)

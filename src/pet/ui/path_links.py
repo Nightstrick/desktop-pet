@@ -74,6 +74,41 @@ def render_rich_html(text: str, accent_color: str, text_color: str = "") -> str:
     return body
 
 
+def format_bilingual_plain(text: str, spoken_text: str = "", zh_text: str = "") -> str:
+    """将普通或双语消息整理为干净纯文本（供复制剪贴板使用）。"""
+    sp = strip_path_links(str(spoken_text or "").strip())
+    zh = strip_path_links(str(zh_text or "").strip())
+    if sp and zh and sp != zh:
+        return f"{sp}\n{zh}"
+    return strip_path_links(str(text or "").strip())
+
+
+def render_bilingual_html(
+    text: str,
+    accent_color: str,
+    text_color: str = "",
+    *,
+    muted_color: str = "#64748B",
+    spoken_text: str = "",
+    spoken_lang: str = "",
+    zh_text: str = "",
+) -> str:
+    """将单语或双语对照消息渲染为清晰美观的 Qt RichText HTML（保留全部可点击路径链接）。"""
+    sp = str(spoken_text or "").strip()
+    zh = str(zh_text or "").strip()
+    if sp and zh and sp != zh:
+        badge = {"ja": "日本語", "en": "EN"}.get(str(spoken_lang or "").strip().lower(), "双语")
+        sp_html = render_rich_html(sp, accent_color, text_color)
+        zh_html = render_rich_html(zh, accent_color, muted_color or text_color)
+        return (
+            f'<div><span style="color:{accent_color}; font-weight:bold; font-size:8.5pt;">[{html.escape(badge)}]</span> '
+            f'{sp_html}</div>'
+            f'<div style="margin-top:5px;"><span style="color:{muted_color}; font-size:8.2pt;">[中]</span> '
+            f'{zh_html}</div>'
+        )
+    return render_rich_html(text, accent_color, text_color)
+
+
 def open_path_in_explorer(url_or_path: str) -> bool:
     """在 Windows 资源管理器中打开文件夹，或打开所在目录并选中目标文件。"""
     raw = str(url_or_path or "").strip()

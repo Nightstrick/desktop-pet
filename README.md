@@ -1,22 +1,69 @@
-# 桌面智能体宠物「真白」（DesktopPet v2.1）
+# 桌面智能体宠物「真白」（DesktopPet）
 
-基于 **PySide6** 与 **大语言模型（LLM）** 开发的 Windows 透明桌面智能体宠物软件。常驻桌面不切窗口即可完成日常系统操作、闲聊陪伴与安全确认交互，支持本地离线规则兜底、本地 Ollama（自动兼容 Qwen2.5 / Qwen3.5 / Qwen4）及通用 OpenAI 兼容外接 API。
+基于 **PySide6**、**大语言模型（LLM）** 与 **流式语音合成（TTS）** 开发的 Windows 透明桌面智能体宠物。常驻桌面、不切窗口即可完成日常系统操作、多轮对话、双语语音陪伴、效率管理与高危操作安全确认。
 
-> 📘 后续个人迭代、架构原理与扩展配方详见：[DEV_GUIDE.md](DEV_GUIDE.md)
+> 📘 架构细节、扩展技能与排错指南另见：[DEV_GUIDE.md](DEV_GUIDE.md)
 
 ---
 
 ## 核心特性
 
-- **26 套高清透明动画与丝滑帧步进**：基于 FFmpeg + Pillow 生成 `540×540` 网格精灵图与 `256×256` 设置缩略图（含 `thinking` / `thinking_ponder` 抱臂沉思 / `thinking_muse` 背手望天 3 种思考形态）；`AssetManager` 采用 LRU 缓存 + `QThread` 异步解码；主窗口基于 `time.monotonic()` 真实时钟驱动 24fps 动画（360×360 逻辑窗口渲染高清帧，像素级 alpha 防误触，透明区域不遮挡下层桌面图标）。
-- **场景与打字感知（隐私安全）**：`BehaviorManager` 仅通过系统键鼠最后输入时间戳与前台窗口标题关键词感知活跃节奏（**绝不记录任何按键内容**）——连续敲键盘时真白会自动进入 `coding` 陪你写代码，听歌/看文档时智能提高 `music` / `read_book` 权重，26 套动作按久未播放时间与时段均衡轮换；保留左键连戳 5 次鼓腮生气彩蛋、桌面左右散步/小跑巡逻与久坐休息提醒。
-- **24 项通用电脑技能（`@skill` 插件体系）**：
-  - **文件与跳转（BFS 搜索）**：`search_files`（广度优先同时搜文件夹与文件，桌面 `文档\java作业` 等深层目录一键直达）、`open_path`、`read_file_preview`；搜索结果在气泡与历史抽屉中**可直接点击跳转 Windows 资源管理器**并高亮文件。
-  - **系统与窗口**：`get_time`、`open_app`（支持设置自定义别名与开始菜单自动扫描）、`open_url`（支持 B站/百度/必应/GitHub/知乎）、`take_screenshot`、`list_windows`、`focus_window`、`show_desktop`、`system_status`、`media_control`。
-  - **效率与生活**：`set_timer` / `manage_timers`（多并发命名闹钟）、`add_note` / `list_notes` / `complete_note`（本地持久化便签待办）、`calculate`（安全 AST 算式与三角/开方）、`get_weather`、`read_clipboard` / `write_clipboard`。
-  - **高危安全双确认**：`lock_screen`、`system_power`、`run_command` 必须经过高危确认弹窗（`ConfirmBubble`）或手动确认才会执行。
-- **双模防误触 AI 大脑**：支持 **离线规则 / 本地 Ollama / 外接 API（DeepSeek、通义千问、硅基流动、Kimi、智谱、OpenAI）** 一键预设与实时模型探测；平衡正反例 Prompt + 五层容错白名单 JSON 解析器大幅降低闲聊误调工具的概率；断网时自动平滑降级 L0 本地规则引擎。
-- **极简 5 标签偏好设置中心**：提供素瓷浅色 / 曜石深色 / 和纸樱霞三套配色、缩放/透明度实时预览、26 动作剧场（分类筛选与即点即演）、AI 人设切换、24 技能独立开关、默认浏览器与搜索引擎选择，以及便签计时实时管理。
+### 1. 26 套高清透明动画 + 单图集内存瘦身
+- **540px 高清直绘与低内存**：基于 FFmpeg + Pillow 生成 `540×540` 网格雪碧图与 `256×256` 缩略图；`AssetManager` 采用**单张雪碧图按帧矩形直绘**（不再预切复制 144 份独立 `QPixmap`，加载峰值直降 67%）+ 紧凑 **LRU 缓存（默认 2 套）** + 隐藏时 `trim_memory()` 自动回收，稳态内存仅约 **400 MB**。
+- **24fps 真实时钟与防误触**：`PetWindow` 按 `time.monotonic()` 推进帧索引不慢放；点击穿透检测仅读取单像素 alpha；应用启动时通过 `SingleInstanceGuard` 防止重复多开。
+- **隐私安全场景感知**：`BehaviorManager` 仅读取键鼠最后活动时间戳与前台窗口标题（**绝不记录任何按键内容**），打字写代码时真白自动陪你敲代码，听歌/看文档时智能切换日常陪伴动作，支持自由散步、连戳彩蛋与久坐提醒。
+
+### 2. 三语双语对照 + 真白本地/云端流式语音（TTS）
+- **三后端自由切换**：
+  1. **本地 GPT-SoVITS**（`v5turbo` 真白原声 + 8 种精选情绪参考音，零额外依赖 `winmm.dll waveOut` 流式边下边播，首包 ~1.3s）；
+  2. **云端 Gemini Flash TTS**（支持情绪风格提示词）；
+  3. **通用 OpenAI 兼容 `/audio/speech`**。
+- **中 / 日 / 英三语与双语对照**：切换日语或英语语音时，单次 LLM 调用同时生成目标语朗读稿与 `[中]` 对照译文，气泡、连续对话窗与历史记录同步呈现双语对照，语音仅朗读目标语种。
+- **三层防拖音与自然节奏**：采用防塌缩采样（`top_p=1.0, top_k=15, temperature=0.95, repetition_penalty=1.45`）+ 句末止符规整 + 纯 Python 40ms 帧级声学拖音检测与多路自动重试 + 异常长停顿压紧，彻底消除长拖音、叹气卡顿与漏句。
+- **智能内存/显存治理**：支持本地 GPT-SoVITS **空闲自动休眠卸载**（默认 15 分钟无对话自动关闭释放 ~7–10 GB 提交内存与显存）、**说话自动按需唤醒**，以及系统托盘/设置页一键 **「释放语音内存 / 显存」**。
+- **音泡同步与短句缓存**：首包出声瞬间同步弹出并锁定气泡，播完后柔和收尾；45 字内常用短句自动本地 WAV 缓存命中秒播。
+
+### 3. 双模防误触 AI 大脑与 26 项 `@skill` 技能
+- **多模型支持与离线兜底**：支持在线 OpenAI 兼容 API（DeepSeek、通义千问、硅基流动、Kimi、智谱、OpenAI 等）、本地 Ollama 以及纯离线 L0 规则引擎；平衡正反例 Prompt + 五层容错白名单 JSON 解析器减少闲聊误调工具，并输出 `[emo:...]` 语义情绪标签。
+- **11 组模块共 26 项内置技能**：
+  - **文件与跳转**：`search_files`（BFS 广度优先同时搜文件夹与文件，气泡/对话窗中**点击路径直达 Windows 资源管理器**）、`open_path`、`read_file_preview`。
+  - **校园网与网络**：`connect_campus_wifi`（SNNU 校园网离线一键认证 + 电脑合盖睡眠唤醒后自动重连）、`open_url`（支持自定义浏览器与默认搜索引擎）。
+  - **效率工具**：`add_note` / `list_notes` / `complete_note` / `delete_note`（支持自然语言时间与单次/每天/工作日/每周/每月/自定义间隔提醒）、`set_timer` / `manage_timers`（多并发番茄钟/倒计时）、`take_screenshot`（全屏或区域框选截图 + 桌面贴图）、`calculate`、`get_weather`、`read_clipboard` / `write_clipboard`。
+  - **系统与窗口**：`get_time`、`open_app`、`list_windows`、`focus_window`、`show_desktop`、`system_status`、`media_control`。
+  - **高危操作二次确认**：`lock_screen`、`system_power`、`run_command` 必须经过确认弹窗才会执行。
+
+### 4. 精致桌面 UI 套件（4 套主题热切换）
+- **4 套主题**：素瓷浅色 / 曜石深色 / 和纸樱霞 / 星穹夜语，所有窗口与控件即时热切换且隔绝系统深色模式串色。
+- **完整交互界面**：
+  - **右键指挥浮盘**（`PetQuickMenu`）：渐变身份顶栏（配真白专属 Q 版头像与语种/语音/锁定胶囊坞）、主次分明 2×2 功能卡、键帽快捷工具清单，严格避让人物轮廓绝不遮挡真白；
+  - **连续对话窗口**（`ChatWindow`）与 **悬浮输入胶囊**（`ChatInputBar`）：双形态一键互切，支持多轮双语展示与自动跟随最新回复；
+  - **可选中复制气泡**（`Bubble`）：支持鼠标划选复制、路径直跳与选中防误隐藏；
+  - **独立效率浮窗**：日历与便签（`NotesWindow`）、专注计时与迷你胶囊（`TimerWindow`）、框选截图与桌面置顶贴图（`RegionCaptureOverlay` / `PinnedScreenshotWidget`）、6 标签实时热生效设置中心（`SettingsDialog`）。
+
+---
+
+## 项目结构一览
+
+```text
+desktop-pet/
+├── assets/
+│   ├── animations.json          # 26 套动作清单（网格坐标、帧率、循环与跳转）
+│   ├── ui/                      # 对话窗横幅图（chat_banner.png；支持放入 mashiro_avatar.png 自定义头像）
+│   ├── voice_refs/manifest.json # 8 种情绪参考语音清单（.wav 原声文件不入 Git）
+│   ├── sprites/                 # 540×540 透明雪碧图（不入 Git）
+│   └── thumbs/                  # 256×256 动作缩略图（不入 Git）
+├── src/pet/
+│   ├── __main__.py              # 程序入口与单实例防多开检查
+│   ├── app.py                   # PetApp 总指挥：装配窗口、行为、AI、语音与事件总线
+│   ├── paths.py                 # 源码与 PyInstaller 打包路径统一解析
+│   ├── core/                    # 状态机、单图集素材管家、自主行为、配置、事件总线、单实例锁
+│   ├── agent/                   # LLM 客户端、对话记忆、五层解析器、双语/情绪 Agent、后台线程
+│   ├── services/                # 流式 TTS（含防拖音与空闲休眠）、便签、计时、校园网、全局热键
+│   ├── skills/                  # @skill 注册机制与 11 组 26 项内置电脑操作技能
+│   └── ui/                      # 透明主窗、气泡、对话窗、输入条、右键浮盘、截图、便签、计时、设置、托盘
+├── tools/                       # 动画切图工具 webm_to_sprite.py / Ollama 启动脚本等
+└── tests/                       # unittest 自动化测试（56 项核心、技能、Agent、语音与 UI 用例）
+```
 
 ---
 
@@ -36,10 +83,10 @@ python -m venv .venv
 # 2. 安装运行依赖
 python -m pip install -r requirements.txt
 
-# 3. 准备 24 套透明动画精灵图与缩略图（若尚未生成）
+# 3. 准备透明动画精灵图与缩略图（若尚未生成）
 python tools\webm_to_sprite.py --input "<你的透明webm目录>" --size 540 --thumb-size 256
 
-# 4. 启动桌面宠物
+# 4. 启动桌宠「真白」
 $env:PYTHONPATH = "src"
 python -m pet
 ```
@@ -48,17 +95,23 @@ python -m pet
 
 ## 日常交互速查
 
-- **左键拖动**：移动真白，松手自动保存坐标（高概率附带俏皮落地反应）
-- **左键单击**：轮换趣味反应（深睡时点击会先伸个懒腰再醒来；3 秒内连戳 5 次触发鼓腮生气）
-- **左键双击 / 全局热键 `Alt+Space` / 托盘菜单**：打开 Raycast 风格悬浮输入胶囊（↑↓ 翻历史，点击历史按钮看记录与快捷指令）
-- **点击气泡/历史中的链接路径**：直接呼出 Windows 资源管理器打开目录或选中目标文件
+- **左键拖动**：自由移动真白，松手自动记住位置
+- **左键单击**：触发互动表情与台词（深睡时会先伸懒腰；3 秒内连戳 5 次触发鼓腮生气彩蛋）
+- **左键双击 / `Alt+Space`**：呼出悬浮快捷输入条（↑↓ 翻历史，点击展开可无缝切到连续对话窗）
+- **右键真白**：呼出防遮挡指挥浮盘（一键切换中/日/英语音、开关语音、锁定位置、打开连续对话/日程/截图/计时/校园网/偏好设置）
+- **右键系统托盘**：支持「显示/隐藏」「释放语音内存 / 显存」「偏好设置」等快捷操作
+- **点击气泡或对话中的文件路径**：直接打开 Windows 资源管理器定位目标文件或文件夹
 
 ---
 
-## 自动化测试
+## 自动化测试与打包
 
 ```powershell
+# 运行全套自动化测试（56 项用例，无界面 offscreen 模式）
 $env:PYTHONPATH = "src"
 $env:QT_QPA_PLATFORM = "offscreen"
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v
+
+# 使用 PyInstaller 打包独立目录版 EXE（规格文件位于 build/DesktopPet.spec）
+.\.venv\Scripts\pyinstaller.exe --noconfirm --clean build\DesktopPet.spec
 ```

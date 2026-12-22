@@ -14,7 +14,7 @@ from PySide6.QtWidgets import (
 )
 
 from pet.ui.icons import make_icon
-from pet.ui.path_links import open_path_in_explorer, render_rich_html
+from pet.ui.path_links import open_path_in_explorer, render_bilingual_html, render_rich_html
 from pet.ui.theme import get_theme
 
 
@@ -140,7 +140,15 @@ class ChatHistoryPopup(QWidget):
                     f"<div style='font-size:8pt; color:{t['text_muted']};'>你 {tm}</div></div>"
                 )
             else:
-                text_html = render_rich_html(raw_text, t["accent"], t["text"])
+                text_html = render_bilingual_html(
+                    raw_text,
+                    t["accent"],
+                    t["text"],
+                    muted_color=t["text_muted"],
+                    spoken_text=str(msg.get("spoken_text", "")),
+                    spoken_lang=str(msg.get("spoken_lang", "")),
+                    zh_text=str(msg.get("zh_text", "")),
+                )
                 blocks.append(
                     f"<div style='margin:4px 28px 6px 0; text-align:left;'>"
                     f"<span style='display:inline-block; background:{t['card']}; color:{t['text']};"

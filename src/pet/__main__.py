@@ -2,14 +2,25 @@ import sys
 
 from PySide6.QtWidgets import QApplication
 
-#from pet.ui.pet_window import PetWindow
 from pet.app import PetApp
+from pet.core.single_instance import SingleInstanceGuard
+
 
 def main():
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
-    pet_app = PetApp()                # 我们自己的应用装配
-    pet_app.start()                   # 显示窗口
-    sys.exit(app.exec()); #事件循环
+
+    guard = SingleInstanceGuard()
+    if not guard.acquire():
+        guard.notify_existing()
+        sys.exit(0)
+
+    pet_app = PetApp()
+    guard.set_activate_callback(pet_app.bring_to_front)
+    app.aboutToQuit.connect(guard.release)
+    pet_app.start()
+    sys.exit(app.exec())
+
+
 if __name__ == "__main__":
     main()

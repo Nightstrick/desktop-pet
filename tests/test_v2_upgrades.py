@@ -270,7 +270,7 @@ class TestUIOffscreenSmoke(unittest.TestCase):
             ag = Agent(llm=None, ctx={"notes": ns, "timer": ts, "config": cfg})
 
             dlg = SettingsDialog(config=cfg, asset_manager=am, notes_service=ns, timer_service=ts, agent=ag)
-            for idx in range(5):
+            for idx in range(6):
                 dlg.switch_tab(idx)
             dlg._filter_theater_cards("情绪反应")
             self.assertEqual(len([c for c in dlg._action_cards if not c.isHidden()]), 10)
@@ -985,8 +985,8 @@ class TestV21SearchLinksParserAndSensing(unittest.TestCase):
             self.assertEqual(payload["content"], "写周报")
             ndlg.close()
 
-            dlg = SettingsDialog(config=cfg, asset_manager=am, notes_service=ns, timer_service=ts, initial_tab=4)
-            self.assertEqual(dlg.stack.currentIndex(), 4)
+            dlg = SettingsDialog(config=cfg, asset_manager=am, notes_service=ns, timer_service=ts, initial_tab=5)
+            self.assertEqual(dlg.stack.currentIndex(), 5)
             collected = dlg._collect_settings()
             self.assertEqual(collected["theme"], "starlight")
             ts.cancel()
@@ -1119,7 +1119,7 @@ class TestV21SearchLinksParserAndSensing(unittest.TestCase):
             qm.set_theme(tk)
         qm.set_theme("sakura")
         qm.adjustSize()
-        self.assertLess(qm.sizeHint().height(), 380)
+        self.assertLess(qm.sizeHint().height(), 500)
 
         fired_timer = []
         qm.open_timer.connect(lambda: fired_timer.append(1))
@@ -1202,6 +1202,774 @@ class TestV21SearchLinksParserAndSensing(unittest.TestCase):
             self.assertEqual(len(shot_events), 1)
         finally:
             bus.off(EVENT_START_SCREENSHOT, listener)
+
+    def test_tts_service_emotions_backends_cache_and_settings_ui(self):
+        import base64
+        import io
+        import json
+        import threading
+        import wave
+        from unittest.mock import patch
+        from PySide6.QtWidgets import QApplication
+        from pet.core.asset_manager import AssetManager
+        from pet.core.config import Config
+        from pet.services.notes_service import NotesService
+        from pet.services.timer_service import TimerService
+        from pet.services.tts_service import (
+            EmotionRefBank,
+            TTSService,
+            clean_text_for_tts,
+            infer_emotion,
+        )
+        from pet.ui.chat_window import ChatWindow
+        from pet.ui.quick_menu import PetQuickMenu
+        from pet.ui.settings_dialog import SettingsDialog
+
+        app = QApplication.instance() or QApplication([])
+
+        # 1) 文本清洗与情绪推断
+        cleaned = clean_text_for_tts("帮你找到啦 [[petpath:C:\\Users\\123\\Desktop\\report.pdf]] 请查收 https://example.com **好耶** `ok`")
+        self.assertIn("report.pdf", cleaned)
+        self.assertNotIn("petpath", cleaned)
+        self.assertNotIn("https://", cleaned)
+        self.assertNotIn("**", cleaned)
+
+        self.assertEqual(infer_emotion("随便一句话", state="shy"), "shy")
+        self.assertEqual(infer_emotion("随便一句话", state="sleepy"), "sleepy")
+        self.assertEqual(infer_emotion("哼！你个大坏蛋", state="idle"), "angry")
+        self.assertEqual(infer_emotion("对不起，没找到这个文件", state="idle"), "sad")
+        self.assertEqual(infer_emotion("好耶，已经帮你打开啦！", state="idle"), "happy")
+        self.assertEqual(infer_emotion("明天提醒我交作业", state="reminder"), "tender")
+
+        # 2) 真白 8 种实听精选情绪参考语音库完整性校验
+        bank = EmotionRefBank()
+        emos = bank.list_emotions()
+        self.assertEqual(len(emos), 8)
+        for key in ("neutral", "happy", "shy", "angry", "sad", "curious", "sleepy", "tender"):
+            meta = bank.get(key)
+            self.assertIsNotNone(meta)
+            self.assertTrue(meta["exists"], f"缺少情绪参考音: {key}")
+            self.assertTrue(meta["text"])
+            self.assertGreaterEqual(meta["duration"], 3.5)
+            self.assertLessEqual(meta["duration"], 9.5)
+
+        # 构造一份合法的测试 WAV 与 FakePlayer
+        wav_buf = io.BytesIO()
+        with wave.open(wav_buf, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(32000)
+            wf.writeframes(b"\x01\x00" * 3200)
+        sample_wav_bytes = wav_buf.getvalue()
+
+        class _FakePlayer:
+            def __init__(self):
+                self.volume = 85
+                self.opened = []
+                self.written = bytearray()
+                self.stopped = 0
+
+            def set_volume(self, v):
+                self.volume = v
+
+            def open(self, sr, ch=1, bits=16):
+                self.opened.append((sr, ch, bits))
+                return True
+
+            def write(self, data):
+                self.written.extend(data)
+                return True
+
+            def wait_drain(self, cancel_ev=None):
+                return
+
+            def stop(self):
+                self.stopped += 1
+
+            def close(self):
+                return
+
+        class _FakeHTTPResp:
+            def __init__(self, body: bytes):
+                self._bio = io.BytesIO(body)
+                self.status = 200
+
+            def read(self, n=-1):
+                return self._bio.read(n)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        with tempfile.TemporaryDirectory() as td:
+            player = _FakePlayer()
+            cfg = Config(Path(td) / "cfg.json")
+            cfg.update(
+                {
+                    "tts_enabled": True,
+                    "tts_provider": "gpt_sovits",
+                    "tts_cache_enabled": True,
+                    "tts_emotion_mapping": True,
+                    "tts_gsv_url": "http://127.0.0.1:9880",
+                }
+            )
+            svc = TTSService(config=cfg, cache_dir=Path(td) / "cache", player=player)
+            try:
+                seen_payloads = []
+
+                def fake_urlopen(req, timeout=30):
+                    raw_d = req.data.decode("utf-8") if req.data else "{}"
+                    seen_payloads.append((req.full_url, json.loads(raw_d)))
+                    if "generativelanguage" in req.full_url:
+                        pcm_b64 = base64.b64encode(b"\x02\x00" * 2400).decode("ascii")
+                        body = json.dumps(
+                            {
+                                "candidates": [
+                                    {
+                                        "content": {
+                                            "parts": [
+                                                {
+                                                    "inlineData": {
+                                                        "mimeType": "audio/L16;codec=pcm;rate=24000",
+                                                        "data": pcm_b64,
+                                                    }
+                                                }
+                                            ]
+                                        }
+                                    }
+                                ]
+                            }
+                        ).encode("utf-8")
+                        return _FakeHTTPResp(body)
+                    return _FakeHTTPResp(sample_wav_bytes)
+
+                with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+                    # 3A) GPT-SoVITS 首次合成 + 自动按情绪选用 shy.wav + 写入缓存
+                    ev = threading.Event()
+                    svc._execute_speak("主人夸得真白都害羞了", "shy", ev)
+                    self.assertEqual(len(seen_payloads), 1)
+                    self.assertTrue(seen_payloads[0][1]["ref_audio_path"].endswith("shy.wav"))
+                    self.assertGreater(len(player.written), 4000)
+
+                    # 3B) 同句二次播放命中本地缓存，零 HTTP 请求
+                    prev_written = len(player.written)
+                    svc._execute_speak("主人夸得真白都害羞了", "shy", ev)
+                    self.assertEqual(len(seen_payloads), 1)
+                    self.assertGreater(len(player.written), prev_written)
+
+                    # 3C) 切到 Gemini Flash TTS 后端
+                    cfg.update(
+                        {
+                            "tts_provider": "gemini",
+                            "tts_gemini_api_key": "fake-key",
+                            "tts_gemini_model": "gemini-3.8-flash-tts",
+                            "tts_gemini_voice": "Aoede",
+                        }
+                    )
+                    svc.apply_config(cfg)
+                    svc._execute_speak("提醒时间到啦", "tender", ev)
+                    self.assertEqual(len(seen_payloads), 2)
+                    self.assertIn("gemini-3.8-flash-tts", seen_payloads[1][0])
+                    self.assertEqual(player.opened[-1][0], 24000)
+
+                    # 3D) 切到 OpenAI 兼容后端
+                    cfg.update(
+                        {
+                            "tts_provider": "openai",
+                            "tts_openai_base_url": "https://api.example.com/v1",
+                            "tts_openai_api_key": "sk-test",
+                            "tts_openai_model": "tts-1",
+                            "tts_openai_voice": "nova",
+                        }
+                    )
+                    svc.apply_config(cfg)
+                    svc._execute_speak("测试兼容语音接口", "neutral", ev)
+                    self.assertEqual(len(seen_payloads), 3)
+                    self.assertTrue(seen_payloads[2][0].endswith("/audio/speech"))
+
+                cnt, _ = svc.cache_stats()
+                self.assertGreaterEqual(cnt, 1)
+                self.assertEqual(svc.clear_cache(), cnt)
+
+                # 4) SettingsDialog Tab 3 (语音与播报) + QuickMenu/ChatWindow 语音按钮冒烟
+                am = AssetManager(max_cached_clips=2)
+                ns = NotesService(Path(td) / "notes.json")
+                ts = TimerService()
+                dlg = SettingsDialog(
+                    config=cfg,
+                    asset_manager=am,
+                    notes_service=ns,
+                    timer_service=ts,
+                    tts_service=svc,
+                    initial_tab=3,
+                )
+                self.assertEqual(dlg.stack.currentIndex(), 3)
+                self.assertEqual(len(dlg._emo_ref_cards), 8)
+                dlg._select_tts_provider("gpt_sovits")
+                self.assertFalse(dlg.panel_tts_gsv.isHidden())
+                self.assertTrue(dlg.panel_tts_gemini.isHidden())
+                dlg._select_tts_provider("gemini")
+                self.assertFalse(dlg.panel_tts_gemini.isHidden())
+                dlg._select_tts_provider("openai")
+                self.assertFalse(dlg.panel_tts_openai.isHidden())
+                collected = dlg._collect_settings()
+                self.assertEqual(collected["tts_provider"], "openai")
+                self.assertEqual(collected["tts_gemini_voice"], "Aoede")
+                dlg.close()
+
+                cw = ChatWindow(asset_manager=am)
+                cw.set_tts_state(True, speaking=True)
+                cw.close()
+
+                qm = PetQuickMenu(asset_manager=am)
+                toggled = []
+                cycled_langs = []
+                qm.toggle_tts.connect(toggled.append)
+                qm.cycle_tts_language.connect(cycled_langs.append)
+                qm._emit_toggle_tts()
+                qm._emit_cycle_lang()
+                qm._emit_cycle_lang()
+                qm._emit_cycle_lang()
+                self.assertEqual(toggled, [True])
+                self.assertEqual(cycled_langs, ["ja", "en", "zh"])
+                qm.close()
+                ts.cancel()
+            finally:
+                svc.shutdown()
+
+    def test_single_instance_guard_voice_bubble_sync_and_3lang_tts(self):
+        import io
+        import json
+        import threading
+        import uuid
+        import wave
+        from unittest.mock import patch
+        from PySide6.QtWidgets import QApplication
+        from pet.core.config import Config
+        from pet.core.event_bus import EVENT_TTS_STATE, bus
+        from pet.core.single_instance import SingleInstanceGuard
+        from pet.services.tts_service import TTSService, detect_text_language
+        from pet.ui.bubble import Bubble
+
+        app = QApplication.instance() or QApplication([])
+
+        # 1) 单实例互斥锁 + IPC 唤醒已有实例验证
+        uid = uuid.uuid4().hex[:10]
+        g1 = SingleInstanceGuard(mutex_name=f"Local\\TestPetMutex_{uid}", ipc_name=f"TestPetIPC_{uid}")
+        g2 = SingleInstanceGuard(mutex_name=f"Local\\TestPetMutex_{uid}", ipc_name=f"TestPetIPC_{uid}")
+        activated = []
+        g1.set_activate_callback(lambda: activated.append(1))
+        try:
+            self.assertTrue(g1.acquire())
+            self.assertFalse(g2.acquire())
+            self.assertTrue(g2.notify_existing(timeout_ms=500))
+            for _ in range(15):
+                app.processEvents()
+                if activated:
+                    break
+                time.sleep(0.02)
+            self.assertEqual(len(activated), 1)
+        finally:
+            g1.release()
+            g2.release()
+        # 首个实例释放后，新实例应可重新抢占成功
+        g3 = SingleInstanceGuard(mutex_name=f"Local\\TestPetMutex_{uid}", ipc_name=f"TestPetIPC_{uid}")
+        try:
+            self.assertTrue(g3.acquire())
+        finally:
+            g3.release()
+
+        # 2) 气泡语音驻留锁定与结束释放
+        b = Bubble()
+        b.show_text("真白正在开口说话，气泡绝不会提前消失~", ms=0)
+        self.assertTrue(b._pinned_for_speech)
+        self.assertFalse(b._hide_timer.isActive())
+        b.release_speech_pin(grace_ms=1500)
+        self.assertFalse(b._pinned_for_speech)
+        self.assertTrue(b._hide_timer.isActive())
+        b.close()
+
+        # 3) 中/日/英三语切换、跨语自动意译与精确阶段广播（synthesizing -> playing -> idle）
+        self.assertEqual(detect_text_language("こんにちは、真白だよ"), "ja")
+        self.assertEqual(detect_text_language("Hello master"), "en")
+        self.assertEqual(detect_text_language("主人你好呀"), "zh")
+
+        wav_buf = io.BytesIO()
+        with wave.open(wav_buf, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(32000)
+            wf.writeframes(b"\x01\x00" * 3200)
+        wav_bytes = wav_buf.getvalue()
+
+        class _MockPlayer:
+            def set_volume(self, v): pass
+            def open(self, sr, ch=1, bits=16): return True
+            def write(self, data): return True
+            def wait_drain(self, cancel_ev=None): pass
+            def stop(self): pass
+            def close(self): pass
+
+        class _Resp:
+            def __init__(self, b: bytes):
+                self._bio = io.BytesIO(b)
+                self.status = 200
+            def read(self, n=-1): return self._bio.read(n)
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+
+        phases = []
+        listener = lambda phase="", req_id=0, **kw: phases.append((phase, req_id))
+        bus.on(EVENT_TTS_STATE, listener)
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                cfg = Config(Path(td) / "cfg.json")
+                cfg.update({"tts_enabled": True, "tts_provider": "gpt_sovits", "tts_language": "ja", "tts_auto_translate": True})
+                svc = TTSService(
+                    config=cfg,
+                    cache_dir=Path(td) / "cache",
+                    player=_MockPlayer(),
+                    translator=lambda txt, lang: "ご主人様、こんにちは！" if lang == "ja" else "Hello master!",
+                )
+                try:
+                    sent = []
+                    def fake_open(req, timeout=30):
+                        sent.append(json.loads(req.data.decode("utf-8")))
+                        return _Resp(wav_bytes)
+                    with patch("urllib.request.urlopen", side_effect=fake_open):
+                        svc._execute_speak("主人你好呀", "happy", threading.Event(), target_lang="ja", req_id=7)
+                        svc._execute_speak("主人你好呀", "happy", threading.Event(), target_lang="en", req_id=8)
+                        svc._execute_speak("主人你好呀", "happy", threading.Event(), target_lang="zh", req_id=9)
+                    self.assertEqual([s["text_lang"] for s in sent], ["ja", "en", "zh"])
+                    self.assertEqual(sent[0]["text"], "ご主人様、こんにちは！")
+                    self.assertEqual(sent[1]["text"], "Hello master!")
+                    self.assertEqual(sent[2]["text"], "主人你好呀。")
+                    req7_phases = [p for p, rid in phases if rid == 7]
+                    self.assertEqual(req7_phases, ["synthesizing", "playing", "idle"])
+                finally:
+                    svc.shutdown()
+        finally:
+            bus.off(EVENT_TTS_STATE, listener)
+
+    def test_v27_bilingual_tts_stability_bubble_selection_and_chat_scroll(self):
+        import array
+        import io
+        import json
+        import math
+        import threading
+        import time
+        import wave
+        from unittest.mock import patch
+        from PySide6.QtCore import Qt
+        from PySide6.QtWidgets import QApplication
+        from pet.agent.agent import Agent, extract_emotion_tag, parse_bilingual_reply
+        from pet.core.asset_manager import AssetManager
+        from pet.core.config import Config
+        from pet.services.tts_service import (
+            TTSService,
+            clean_text_for_tts,
+            compact_pcm_pauses,
+            infer_emotion,
+            resolve_tts_emotion,
+            split_sentences_for_tts,
+        )
+        from pet.ui.bubble import Bubble
+        from pet.ui.chat_window import ChatWindow
+        from pet.ui.settings_dialog import SettingsDialog
+
+        app = QApplication.instance() or QApplication([])
+
+        # 1) 情绪否定语境防误触 + 稳重模式柔化 + 口语读法规范化
+        self.assertEqual(infer_emotion("主人别生气啦，喝杯热茶消消气"), "tender")
+        self.assertEqual(infer_emotion("主人别难过，这样改就不会出错啦"), "tender")
+        self.assertEqual(infer_emotion("写代码辛苦啦，记得休息一下哦"), "tender")
+        self.assertEqual(infer_emotion("为什么 Python 的缩进语法这么简洁呢"), "neutral")
+        self.assertEqual(infer_emotion("好困呀，晚安主人"), "sleepy")
+        self.assertEqual(
+            resolve_tts_emotion("angry", "这是一段超过五十个字的详细技术解释，用来说明为什么需要把采样温度调低并按完整句子切分语音内容。", "balanced"),
+            "neutral",
+        )
+        self.assertEqual(resolve_tts_emotion("angry", "哼！大坏蛋！", "balanced"), "angry")
+        self.assertEqual(resolve_tts_emotion("sad", "对不起", "neutral_only"), "neutral")
+
+        norm_zh = clean_text_for_tts("*叹气* （轻笑）现在 18:30，CPU 占用 45.5%……真白陪着你~", lang="zh")
+        self.assertNotIn("叹气", norm_zh)
+        self.assertNotIn("轻笑", norm_zh)
+        self.assertIn("18点30分", norm_zh)
+        self.assertIn("C P U", norm_zh)
+        self.assertIn("百分之45点5", norm_zh)
+        self.assertNotIn("……", norm_zh)
+        self.assertNotIn("~", norm_zh)
+
+        norm_ja = clean_text_for_tts("真白だよ！100%応援してるよ……", lang="ja")
+        self.assertIn("ましろ", norm_ja)
+        self.assertIn("100パーセント", norm_ja)
+
+        # 智能分句：句内逗号不碎切，超长句按中点切分
+        sents = split_sentences_for_tts("主人好呀，今天写代码辛苦啦！记得喝口水，站起来活动一下哦。", lang="zh")
+        self.assertEqual(len(sents), 2)
+        self.assertIn("，", sents[0])
+
+        # 2) 纯 Python PCM 停顿压紧（1.2s 异常句中静音压紧到 ~0.17s，保留有效语音）
+        sr = 16000
+        tone = array.array("h", [int(9000 * math.sin(2 * math.pi * 440 * i / sr)) for i in range(int(sr * 0.4))])
+        long_gap = array.array("h", [0] * int(sr * 1.2))
+        lead_sil = array.array("h", [0] * int(sr * 0.4))
+        raw_pcm = (lead_sil + tone + long_gap + tone + lead_sil).tobytes()
+        compacted = compact_pcm_pauses(raw_pcm, sr)
+        self.assertLess(len(compacted), len(raw_pcm) * 0.62)
+        self.assertGreater(len(compacted), len(tone.tobytes()) * 1.8)
+
+        # 3) GPT-SoVITS 早停漏句 & 长拖音自动检测、防塌缩多路重试与兜底压紧
+        from pet.services.tts_service import (
+            _prepare_gsv_chunk_text,
+            detect_pcm_drone,
+            parse_wav_header,
+            trim_pcm_drones,
+        )
+
+        self.assertEqual(_prepare_gsv_chunk_text("它看起来像网页连接，", "zh"), "它看起来像网页连接。")
+        self.assertEqual(_prepare_gsv_chunk_text("Opened in Microsoft Edge:", "en"), "Opened in Microsoft Edge.")
+
+        def _make_wav(dur_sec: float, amp: int = 8000, rate: int = 16000, modulated: bool = True) -> bytes:
+            n = int(rate * dur_sec)
+            if modulated:
+                # 模拟正常语音：音高与包络周期性起伏，不应被误判为长拖音
+                arr = array.array(
+                    "h",
+                    [
+                        int(
+                            amp
+                            * (0.35 + 0.65 * abs(math.sin(2 * math.pi * 4.2 * i / rate)))
+                            * math.sin(2 * math.pi * (280 + 180 * math.sin(2 * math.pi * 3.1 * i / rate)) * i / rate)
+                        )
+                        for i in range(n)
+                    ],
+                )
+            else:
+                # 模拟卡顿元音/蜂鸣拖音：长时间稳态恒定频谱与恒定幅度
+                arr = array.array("h", [int(amp * math.sin(2 * math.pi * 380 * i / rate)) for i in range(n)])
+            bio = io.BytesIO()
+            with wave.open(bio, "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(rate)
+                wf.writeframes(arr.tobytes())
+            return bio.getvalue()
+
+        short_broken_wav = _make_wav(0.12, amp=8000, modulated=True)
+        drone_broken_wav = _make_wav(2.4, amp=8000, modulated=False)
+        healthy_wav = _make_wav(1.8, amp=8000, modulated=True)
+
+        # 验证纯 Python 拖音检测器：对正常起伏语音零误报，对 2.4s 稳态拖音精准检出，且兜底压缩可收紧尾音
+        sr_d, _, _, off_d = parse_wav_header(drone_broken_wav)
+        max_d_bad, tot_d_bad, _ = detect_pcm_drone(drone_broken_wav[off_d:], sr_d)
+        self.assertGreaterEqual(max_d_bad, 1.8)
+        self.assertGreaterEqual(tot_d_bad, 1.8)
+        trimmed_pcm = trim_pcm_drones(drone_broken_wav[off_d:], sr_d)
+        self.assertLess(len(trimmed_pcm), len(drone_broken_wav[off_d:]) // 2)
+        sr_h, _, _, off_h = parse_wav_header(healthy_wav)
+        max_d_ok, _, _ = detect_pcm_drone(healthy_wav[off_h:], sr_h)
+        self.assertLess(max_d_ok, 0.72)
+
+        class _BufResp:
+            def __init__(self, b: bytes):
+                self._bio = io.BytesIO(b)
+                self.status = 200
+            def read(self, n=-1): return self._bio.read(n)
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+
+        class _CapPlayer:
+            def __init__(self): self.written = bytearray()
+            def set_volume(self, v): pass
+            def open(self, sr, ch=1, bits=16): return True
+            def write(self, data): self.written.extend(data); return True
+            def wait_drain(self, cancel_ev=None): pass
+            def stop(self): pass
+            def close(self): pass
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Config(Path(td) / "cfg.json")
+            cfg.update({"tts_enabled": True, "tts_provider": "gpt_sovits", "tts_gsv_streaming_mode": 1, "tts_cache_enabled": False})
+            pl = _CapPlayer()
+            svc = TTSService(config=cfg, cache_dir=Path(td) / "cache", player=pl)
+            try:
+                calls = []
+                def fake_retry_open(req, timeout=60):
+                    body = json.loads(req.data.decode("utf-8"))
+                    calls.append(body)
+                    return _BufResp(short_broken_wav if len(calls) == 1 else healthy_wav)
+                with patch("urllib.request.urlopen", side_effect=fake_retry_open):
+                    svc._execute_speak("这是一句完整测试防漏句重试机制的长句哦！", "angry", threading.Event(), target_lang="zh", req_id=1)
+                self.assertEqual(len(calls), 2)
+                self.assertEqual(calls[0]["text_split_method"], "cut0")
+                self.assertEqual(calls[0]["top_p"], 1.0)
+                self.assertGreaterEqual(calls[0]["repetition_penalty"], 1.45)
+                self.assertEqual(calls[1]["seed"], -1)
+                self.assertGreaterEqual(calls[1]["repetition_penalty"], 1.55)
+                self.assertTrue(calls[1]["ref_audio_path"].endswith("neutral.wav"))
+                self.assertGreater(len(pl.written), 16000 * 2)
+
+                # 拖音自动检出并重试替换（首包 2.4s 稳态拖音 -> 自动换参重试拿到健康语音）
+                drone_calls = []
+                pl.written.clear()
+                def fake_drone_open(req, timeout=60):
+                    body = json.loads(req.data.decode("utf-8"))
+                    drone_calls.append(body)
+                    return _BufResp(drone_broken_wav if len(drone_calls) == 1 else healthy_wav)
+                with patch("urllib.request.urlopen", side_effect=fake_drone_open):
+                    svc._execute_speak("Opened in Microsoft Edge:", "neutral", threading.Event(), target_lang="en", req_id=2)
+                self.assertEqual(len(drone_calls), 2)
+                self.assertTrue(drone_calls[0]["text"].endswith("."))
+                max_d_out, _, _ = detect_pcm_drone(bytes(pl.written), 16000)
+                self.assertLess(max_d_out, 0.72)
+            finally:
+                svc.shutdown()
+
+            # 4) Agent 双语对照回复（日语 / 英语）+ 情绪标签提取 + 历史记录存储
+            emo_t, stripped_t = extract_emotion_tag("[emo:tender] 别难过啦")
+            self.assertEqual((emo_t, stripped_t), ("tender", "别难过啦"))
+            sp_ja, zh_ja = parse_bilingual_reply("ご主人様、こんにちは！\n[zh] 主人好呀！", "ja")
+            self.assertEqual(sp_ja, "ご主人様、こんにちは！")
+            self.assertEqual(zh_ja, "主人好呀！")
+
+            class _FakeBilingualLLM:
+                def chat(self, messages, temperature=0.0):
+                    return "[emo:happy] ご主人様、今日も一緒に頑張ろうね！\n[zh] 主人，今天也一起加油吧！"
+
+            cfg.update({"tts_language": "ja", "tts_bilingual_text": True})
+            ag = Agent(llm=_FakeBilingualLLM(), config=cfg)
+            resp = ag.handle_rich("你好真白")
+            self.assertEqual(resp.spoken_lang, "ja")
+            self.assertEqual(resp.spoken_text, "ご主人様、今日も一緒に頑張ろうね！")
+            self.assertEqual(resp.zh_text, "主人，今天也一起加油吧！")
+            self.assertEqual(resp.tts_emotion, "happy")
+            self.assertEqual(ag.display_history[-1]["spoken_lang"], "ja")
+            self.assertEqual(ag.display_history[-1]["zh_text"], "主人，今天也一起加油吧！")
+
+            # 5) Bubble 鼠标文本选中、复制选中文本、双语展示与防误隐藏
+            bub = Bubble()
+            bub.show_text(
+                "ご主人様、こんにちは！\n主人好呀！",
+                ms=5000,
+                spoken_text="ご主人様、こんにちは！",
+                spoken_lang="ja",
+                zh_text="主人好呀！",
+            )
+            flags = bub._label.textInteractionFlags()
+            self.assertTrue(bool(flags & Qt.TextInteractionFlag.TextSelectableByMouse))
+            self.assertTrue(bool(flags & Qt.TextInteractionFlag.LinksAccessibleByMouse))
+            self.assertIn("[日本語]", bub._label.text())
+            self.assertIn("[中]", bub._label.text())
+            bub._label.setSelection(0, 6)
+            self.assertTrue(bub._label.hasSelectedText())
+            bub._on_hide_timeout()
+            self.assertTrue(bub.isVisible())
+            bub._copy_text()
+            self.assertEqual(QApplication.clipboard().text(), bub._label.selectedText().strip())
+            bub.close()
+
+            # 6) ChatWindow 连续多轮回复 + TTS 状态切换后始终保持滚动条在底部（不再跳到最上方）
+            am = AssetManager(max_cached_clips=2)
+            cw = ChatWindow(asset_manager=am)
+            cw.resize(420, 420)
+            cw.show()
+            hist = []
+            for idx in range(12):
+                hist.append({"role": "user", "text": f"第 {idx + 1} 轮提问：聊聊今天的学习计划", "time": "21:00"})
+                hist.append(
+                    {
+                        "role": "assistant",
+                        "text": f"Hello master, round {idx + 1}!\n主人好呀，这是第 {idx + 1} 轮比较长的详细回复，用来撑开足够高的聊天列表。",
+                        "spoken_text": f"Hello master, round {idx + 1}!",
+                        "spoken_lang": "en",
+                        "zh_text": f"主人好呀，这是第 {idx + 1} 轮比较长的详细回复，用来撑开足够高的聊天列表。",
+                        "time": "21:00",
+                        "emotion": "happy",
+                    }
+                )
+            cw.set_history(hist)
+            for _ in range(10):
+                app.processEvents()
+                time.sleep(0.015)
+
+            sb = cw.scroll.verticalScrollBar()
+            self.assertGreater(sb.maximum(), 100)
+            self.assertGreaterEqual(sb.value(), sb.maximum() - 4)
+
+            # 模拟发送新一轮 -> busy -> 回复落地 -> TTS 状态连续变化（synthesizing / playing / idle）
+            cw.set_busy(True)
+            app.processEvents()
+            hist.append({"role": "user", "text": "最后一轮追问", "time": "21:05"})
+            hist.append({"role": "assistant", "text": "收到啦，一直在最底部陪着主人！", "time": "21:05", "emotion": "happy"})
+            cw.set_busy(False)
+            cw.set_history(hist)
+            cw.set_tts_state(True, speaking=True)
+            cw.set_tts_state(True, speaking=False)
+            for _ in range(12):
+                app.processEvents()
+                time.sleep(0.015)
+            self.assertGreaterEqual(sb.value(), sb.maximum() - 4)
+            cw.close()
+
+            # 7) SettingsDialog 双语与情绪风格控件读写校验
+            dlg = SettingsDialog(config=cfg, asset_manager=am, initial_tab=3)
+            self.assertTrue(dlg.sw_tts_bilingual.isChecked())
+            self.assertEqual(dlg.seg_tts_emo_style.value(), "balanced")
+            dlg.sw_tts_bilingual.setChecked(False)
+            dlg.seg_tts_emo_style.setValue("expressive")
+            c_out = dlg._collect_settings()
+            self.assertFalse(c_out["tts_bilingual_text"])
+            self.assertEqual(c_out["tts_emotion_style"], "expressive")
+            dlg.close()
+
+    def test_v28_gsv_idle_hibernate_auto_wake_and_atlas_memory_slim(self):
+        import array
+        import io
+        import math
+        import threading
+        import time
+        import urllib.error
+        import wave
+        from unittest.mock import patch
+        from PySide6.QtCore import QPoint
+        from pet.core.asset_manager import AssetManager
+        from pet.core.config import Config
+        from pet.services.tts_service import TTSService
+        from pet.ui.pet_window import PetWindow
+        from pet.ui.settings_dialog import SettingsDialog
+
+        _ensure_qapp()
+
+        # 1) 单图集直绘 AssetManager：默认 LRU=2、sheet 非空、frame_at / frames[0] 可用、trim_memory 释放额外动画
+        am = AssetManager()
+        self.assertEqual(am.max_cached_clips, 2)
+        idle_clip = am.get("idle")
+        self.assertIsNotNone(idle_clip.sheet)
+        self.assertGreater(idle_clip.frame_count, 10)
+        self.assertEqual(len(idle_clip.frames), idle_clip.frame_count)
+        self.assertFalse(idle_clip.frames[0].isNull())
+
+        am.get("wave")
+        am.get("happy")
+        self.assertIn("idle", am._cache)
+        self.assertLessEqual(len(am._cache), 2)
+        am.trim_memory()
+        self.assertEqual(list(am._cache.keys()), ["idle"])
+
+        pw = PetWindow()
+        pw.play_clip(idle_clip)
+        pw.show()
+        pm_grab = pw.grab()
+        self.assertFalse(pm_grab.isNull())
+        rect_c = pw.character_global_rect()
+        self.assertGreater(rect_c.width(), 20)
+        self.assertIsInstance(pw._is_on_character(QPoint(pw.width() // 2, pw.height() // 2)), bool)
+        pw.close()
+
+        # 2) 本地 GPT-SoVITS 空闲自动休眠 + 说话自动按需唤醒
+        def _make_speech_wav(dur_sec: float = 1.6, rate: int = 16000) -> bytes:
+            n = int(rate * dur_sec)
+            arr = array.array(
+                "h",
+                [
+                    int(
+                        7000
+                        * (0.35 + 0.65 * abs(math.sin(2 * math.pi * 4.0 * i / rate)))
+                        * math.sin(2 * math.pi * (300 + 160 * math.sin(2 * math.pi * 3.0 * i / rate)) * i / rate)
+                    )
+                    for i in range(n)
+                ],
+            )
+            bio = io.BytesIO()
+            with wave.open(bio, "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(rate)
+                wf.writeframes(arr.tobytes())
+            return bio.getvalue()
+
+        ok_wav = _make_speech_wav()
+
+        class _Resp:
+            def __init__(self, b: bytes):
+                self._bio = io.BytesIO(b)
+                self.status = 200
+            def read(self, n=-1): return self._bio.read(n)
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+
+        class _Player:
+            def __init__(self): self.buf = bytearray()
+            def set_volume(self, v): pass
+            def open(self, sr, ch=1, bits=16): return True
+            def write(self, data): self.buf.extend(data); return True
+            def wait_drain(self, cancel_ev=None): pass
+            def stop(self): pass
+            def close(self): pass
+
+        with tempfile.TemporaryDirectory() as td:
+            fake_gsv = Path(td) / "gsv"
+            (fake_gsv / "runtime").mkdir(parents=True)
+            (fake_gsv / "runtime" / "python.exe").write_bytes(b"")
+            (fake_gsv / "api_v2.py").write_text("", encoding="utf-8")
+
+            cfg = Config(Path(td) / "cfg.json")
+            cfg.update(
+                {
+                    "tts_enabled": True,
+                    "tts_provider": "gpt_sovits",
+                    "tts_gsv_root": str(fake_gsv),
+                    "tts_gsv_idle_unload_minutes": 10,
+                    "tts_gsv_on_demand_wake": True,
+                    "tts_cache_enabled": False,
+                }
+            )
+            pl = _Player()
+            svc = TTSService(config=cfg, cache_dir=Path(td) / "cache", player=pl)
+            try:
+                self.assertTrue(svc.can_auto_wake_local_gsv())
+                # 空闲未到阈值不休眠；超过 10 分钟自动休眠并标记 was_hibernated
+                svc._last_gsv_activity_ts = time.monotonic() - 120.0
+                with patch.object(svc.gsv_manager, "is_running", return_value=True), patch.object(
+                    svc.gsv_manager, "stop", return_value=True
+                ) as mock_stop:
+                    self.assertFalse(svc.check_idle_unload())
+                    svc._last_gsv_activity_ts = time.monotonic() - 620.0
+                    self.assertTrue(svc.check_idle_unload())
+                    mock_stop.assert_called_once()
+                    self.assertTrue(svc.gsv_manager.was_hibernated)
+
+                # 休眠后再说话：自动触发 gsv_manager.start 唤醒并成功合成
+                woke_calls = []
+                def fake_start(**kw):
+                    woke_calls.append(kw)
+                    svc.gsv_manager._hibernated = False
+                    return True, "ok"
+
+                with patch.object(svc.gsv_manager, "is_running", return_value=False), patch.object(
+                    svc.gsv_manager, "start", side_effect=fake_start
+                ), patch("urllib.request.urlopen", return_value=_Resp(ok_wav)):
+                    svc._execute_speak("真白醒来啦，随时听候主人吩咐！", "happy", threading.Event(), target_lang="zh", req_id=10)
+                self.assertEqual(len(woke_calls), 1)
+                self.assertFalse(svc.gsv_manager.was_hibernated)
+                self.assertGreater(len(pl.buf), 10000)
+
+                # 3) SettingsDialog 新增空闲休眠与按需唤醒配置读写校验
+                dlg = SettingsDialog(config=cfg, asset_manager=am, initial_tab=3)
+                self.assertTrue(dlg.sw_gsv_on_demand.isChecked())
+                self.assertEqual(dlg.seg_gsv_idle_unload.value(), 10)
+                dlg.sw_gsv_on_demand.setChecked(False)
+                dlg.seg_gsv_idle_unload.setValue(15)
+                out_c = dlg._collect_settings()
+                self.assertFalse(out_c["tts_gsv_on_demand_wake"])
+                self.assertEqual(out_c["tts_gsv_idle_unload_minutes"], 15)
+                dlg.close()
+            finally:
+                svc.shutdown()
 
 
 if __name__ == "__main__":

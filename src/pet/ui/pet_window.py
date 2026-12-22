@@ -55,6 +55,7 @@ class PetWindow(QWidget):
         self._apply_window_flags()
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
 
+        self._clip: AnimationClip | None = None
         self.frames: list[QPixmap] = []
         self._idx = 0
         self._fps = max(1, int(fps))
@@ -122,6 +123,7 @@ class PetWindow(QWidget):
         self.timer.setInterval(max(1, round(1000 / effective_fps)))
 
     def play_clip(self, clip: AnimationClip):
+        self._clip = clip
         self.frames = clip.frames
         self._idx = 0
         self._fps = max(1, clip.fps)
@@ -133,8 +135,8 @@ class PetWindow(QWidget):
         effective_fps = max(1, min(self._fps, self._fps_cap))
         self.timer.setInterval(max(1, round(1000 / effective_fps)))
 
-        # 保持逻辑基准窗口为 360x360，底层用 540x540 超清源帧绘制，高分屏下立绘锐利不发糊
-        if self.frames:
+        # 保持逻辑基准窗口为 360x360，底层用 540x540 超清雪碧图直绘，高分屏下立绘锐利且内存减半
+        if clip.frame_count > 0:
             self._base_w = C.DEFAULT_BASE_SIZE
             self._base_h = C.DEFAULT_BASE_SIZE
         else:
@@ -185,11 +187,19 @@ class PetWindow(QWidget):
     def _is_on_character(self, local_pos: QPoint) -> bool:
         if not self.frames:
             return True
-        pm = self.frames[self._idx]
         w, h = max(1, self.width()), max(1, self.height())
         lx, ly = local_pos.x(), local_pos.y()
         if lx < 0 or ly < 0 or lx >= w or ly >= h:
             return False
+        if self._clip is not None and self._clip.sheet is not None and self._idx < len(self._clip.frame_rects):
+            src = self._clip.frame_rects[self._idx]
+            fx = min(src.width() - 1, max(0, int(lx * src.width() / w)))
+            fy = min(src.height() - 1, max(0, int(ly * src.height() / h)))
+            if self._flipped:
+                fx = src.width() - 1 - fx
+            px_img = self._clip.sheet.copy(src.x() + fx, src.y() + fy, 1, 1).toImage()
+            return px_img.pixelColor(0, 0).alpha() >= C.OPAQUE_ALPHA_THRESHOLD
+        pm = self.frames[self._idx]
         fx = min(pm.width() - 1, max(0, int(lx * pm.width() / w)))
         fy = min(pm.height() - 1, max(0, int(ly * pm.height() / h)))
         if self._flipped:
@@ -202,17 +212,29 @@ class PetWindow(QWidget):
         fg = self.frameGeometry()
         if not self.frames:
             return fg
-        pm = self.frames[self._idx]
+        if self._clip is not None and self._clip.sheet is not None and self._idx < len(self._clip.frame_rects):
+            cache_key = (self._clip.sheet.cacheKey(), self._idx, self._flipped, self.width(), self.height())
+            if (
+                getattr(self, "_char_rect_cache_key", None) == cache_key
+                and getattr(self, "_char_rect_local", None) is not None
+            ):
+                loc = self._char_rect_local
+                return QRect(fg.left() + loc.left(), fg.top() + loc.top(), loc.width(), loc.height())
+            pm = self._clip.frame_at(self._idx)
+        else:
+            pm = self.frames[self._idx]
+            if pm.isNull():
+                return fg
+            cache_key = (pm.cacheKey(), self._flipped, self.width(), self.height())
+            if (
+                getattr(self, "_char_rect_cache_key", None) == cache_key
+                and getattr(self, "_char_rect_local", None) is not None
+            ):
+                loc = self._char_rect_local
+                return QRect(fg.left() + loc.left(), fg.top() + loc.top(), loc.width(), loc.height())
+
         if pm.isNull():
             return fg
-        cache_key = (pm.cacheKey(), self._flipped, self.width(), self.height())
-        if (
-            getattr(self, "_char_rect_cache_key", None) == cache_key
-            and getattr(self, "_char_rect_local", None) is not None
-        ):
-            loc = self._char_rect_local
-            return QRect(fg.left() + loc.left(), fg.top() + loc.top(), loc.width(), loc.height())
-
         mask_rect = QRegion(pm.mask()).boundingRect()
         if mask_rect.isEmpty():
             return fg
@@ -234,6 +256,21 @@ class PetWindow(QWidget):
 
     def paintEvent(self, event):
         painter = QPainter(self)
+        if self._clip is not None and self._clip.sheet is not None and self._idx < len(self._clip.frame_rects):
+            src_rect = self._clip.frame_rects[self._idx]
+            if not self._flipped and self.size() == src_rect.size():
+                painter.drawPixmap(0, 0, self._clip.sheet, src_rect.x(), src_rect.y(), src_rect.width(), src_rect.height())
+                return
+            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+            if self._flipped:
+                painter.save()
+                painter.translate(self.width(), 0)
+                painter.scale(-1.0, 1.0)
+                painter.drawPixmap(self.rect(), self._clip.sheet, src_rect)
+                painter.restore()
+            else:
+                painter.drawPixmap(self.rect(), self._clip.sheet, src_rect)
+            return
         if self.frames:
             frame = self.frames[self._idx]
             if not self._flipped and self.size() == frame.size():

@@ -53,6 +53,39 @@ DEFAULTS = {
     "custom_apps": {},
     "extra_search_dirs": [],
     "global_hotkey": "Alt+Space",
+    # 语音合成（TTS 双后端：本地 GPT-SoVITS 流式 + 云端 Gemini / OpenAI 兼容 API）
+    "tts_enabled": False,
+    "tts_provider": "gpt_sovits",     # gpt_sovits / gemini / openai
+    "tts_language": "zh",             # zh / ja / en（中 / 日 / 英三语切换）
+    "tts_auto_translate": True,       # 切到日语/英语时自动将中文回复意译为目标语言朗读
+    "tts_bilingual_text": True,       # 语音选日文/英文时，气泡与对话窗同时显示双语对照文字
+    "tts_volume": 85,                 # 0 - 100
+    "tts_speed": 1.0,                 # 0.7 - 1.5
+    "tts_auto_speak_reply": True,     # 自动朗读真白的对话回复
+    "tts_auto_speak_bubble": False,   # 状态切换被动气泡是否朗读
+    "tts_auto_speak_reminder": True,  # 待办/日程提醒与计时结束自动朗读
+    "tts_emotion_mapping": True,      # 按真白当前情绪/动作自动匹配参考语音
+    "tts_emotion_style": "balanced",  # balanced(稳重自然) / expressive(丰富表现) / neutral_only(恒定温柔)
+    "tts_cache_enabled": True,        # 短句本地 WAV 缓存（命中秒播）
+    "tts_gsv_url": "http://127.0.0.1:9880",
+    "tts_gsv_root": r"D:\GPT-SoVITS\GPT-SoVITS-v2pro-20261006nvidia50x0",
+    "tts_gsv_gpt_weights": "GPT_weights_v5turbo/mashiro-e15.ckpt",
+    "tts_gsv_sovits_weights": "SoVITS_weights_v5turbo/mashiro_e4_s3212_l32.pth",
+    "tts_gsv_streaming_mode": 1,      # 1=高音质按句流式(~1.1s首包) / 2=块流式 / 0=非流式
+    "tts_gsv_auto_start": False,      # 启动桌宠时是否自动后台拉起本地 GPT-SoVITS
+    "tts_gsv_on_demand_wake": True,   # 本地语音休眠/未启动时，需要说话自动按需唤醒
+    "tts_gsv_idle_unload_minutes": 15,# 本地 GPT-SoVITS 空闲多少分钟后自动休眠释放提交内存与显存（0=不休眠）
+    "tts_gsv_ref_audio": "",          # 手动覆写参考音频（留空则使用情绪语音库）
+    "tts_gsv_ref_text": "",
+    "tts_gsv_ref_lang": "ja",
+    "tts_gemini_api_key": "",
+    "tts_gemini_model": "gemini-2.5-flash-preview-tts",
+    "tts_gemini_voice": "Aoede",
+    "tts_gemini_base_url": "https://generativelanguage.googleapis.com",
+    "tts_openai_base_url": "",
+    "tts_openai_api_key": "",
+    "tts_openai_model": "tts-1",
+    "tts_openai_voice": "nova",
 }
 
 

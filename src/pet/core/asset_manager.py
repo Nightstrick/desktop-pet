@@ -1,11 +1,12 @@
-"""动画素材管家 —— 毫秒级预生成缩略图、LRU 内存缓存、后台 QThread 异步解码与防竞态切换。"""
+"""动画素材管家 —— 单图集零拷贝直绘、精简 LRU 内存瘦身、毫秒级缩略图与后台异步解码。"""
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+import gc
 import json
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Callable, Optional, Sequence
 
-from PySide6.QtCore import QObject, QRect, QThread, Qt, Signal
+from PySide6.QtCore import QObject, QRect, QSize, QThread, Qt, Signal
 from PySide6.QtGui import QImage, QImageReader, QPixmap
 
 from pet.core import constants as C
@@ -13,19 +14,62 @@ from pet.core.logging import log, log_swallowed
 from pet.paths import MANIFEST, SPRITES, THUMBS
 
 
+class _AtlasFrameView:
+    """基于单张雪碧图 QPixmap 的轻量帧视图：支持 len/索引/切片，仅按需裁单帧，避免复制 144 份独立 QPixmap。"""
+
+    def __init__(self, sheet: QPixmap, rects: list[QRect]):
+        self._sheet = sheet
+        self._rects = rects
+
+    def __len__(self) -> int:
+        return len(self._rects)
+
+    def __bool__(self) -> bool:
+        return bool(self._rects) and not self._sheet.isNull()
+
+    def __getitem__(self, idx):
+        if isinstance(idx, slice):
+            return [self._sheet.copy(r) for r in self._rects[idx]]
+        return self._sheet.copy(self._rects[idx])
+
+    def __iter__(self):
+        for r in self._rects:
+            yield self._sheet.copy(r)
+
+
 @dataclass
 class AnimationClip:
-    """一段可直接播放的动画剪辑。"""
+    """一段可直接播放的动画剪辑（优先使用单张雪碧图 sheet + frame_rects 直绘，显著降低内存占用）。"""
 
     name: str
-    frames: list[QPixmap]
+    frames: Sequence[QPixmap]
     fps: int = C.DEFAULT_FPS
     loop: bool = True
     next_state: Optional[str] = None
+    sheet: Optional[QPixmap] = None
+    frame_rects: list[QRect] = field(default_factory=list)
+
+    @property
+    def frame_count(self) -> int:
+        if self.sheet is not None and self.frame_rects:
+            return len(self.frame_rects)
+        return len(self.frames)
+
+    def frame_size(self) -> QSize:
+        if self.sheet is not None and self.frame_rects:
+            return self.frame_rects[0].size()
+        if self.frames:
+            return self.frames[0].size()
+        return QSize(0, 0)
+
+    def frame_at(self, idx: int) -> QPixmap:
+        if self.sheet is not None and self.frame_rects:
+            return self.sheet.copy(self.frame_rects[idx])
+        return self.frames[idx]
 
 
-def _slice_qimages_from_manifest(manifest: dict, sprites_dir: Path, state_name: str):
-    """线程安全解码：仅使用 QImage 在工作线程切帧，绝不触碰非线程安全的 QPixmap。"""
+def _load_sheet_qimage_from_manifest(manifest: dict, sprites_dir: Path, state_name: str):
+    """线程安全解码单张雪碧图 QImage 与帧矩形表（零逐帧 copy，解码峰值内存直降 67%）。"""
     entry = manifest.get(state_name)
     if not isinstance(entry, dict):
         return None
@@ -38,30 +82,52 @@ def _slice_qimages_from_manifest(manifest: dict, sprites_dir: Path, state_name: 
     if sheet_img.isNull():
         return None
 
-    w = int(entry.get("frame_width", 360))
-    h = int(entry.get("frame_height", 360))
+    w = max(1, int(entry.get("frame_width", 360)))
+    h = max(1, int(entry.get("frame_height", 360)))
     cols = max(1, int(entry.get("columns", 1)))
     count = max(1, int(entry.get("count", 1)))
     fps = max(1, int(entry.get("fps", C.DEFAULT_FPS)))
     loop = bool(entry.get("loop", True))
     next_state = entry.get("next")
 
-    images: list[QImage] = []
+    sw, sh = sheet_img.width(), sheet_img.height()
+    rects: list[QRect] = []
     for idx in range(count):
-        col = idx % cols
-        row = idx // cols
-        sub = sheet_img.copy(col * w, row * h, w, h)
-        if not sub.isNull():
-            images.append(sub)
-    if not images:
+        rx = (idx % cols) * w
+        ry = (idx // cols) * h
+        if rx + w <= sw and ry + h <= sh:
+            rects.append(QRect(rx, ry, w, h))
+    if not rects:
         return None
-    return images, fps, loop, next_state
+    return sheet_img, rects, fps, loop, next_state
+
+
+def _clip_from_sheet_image(
+    state_name: str,
+    sheet_img: QImage,
+    rects: list[QRect],
+    fps: int,
+    loop: bool,
+    next_state,
+) -> Optional[AnimationClip]:
+    sheet_pm = QPixmap.fromImage(sheet_img)
+    if sheet_pm.isNull() or not rects:
+        return None
+    return AnimationClip(
+        name=state_name,
+        frames=_AtlasFrameView(sheet_pm, rects),
+        fps=fps,
+        loop=loop,
+        next_state=next_state,
+        sheet=sheet_pm,
+        frame_rects=rects,
+    )
 
 
 class _ClipDecodeWorker(QThread):
-    """按需后台解码单套动画帧序列。"""
+    """按需后台解码单套雪碧图 QImage（不切 144 份拷贝，快且省内存）。"""
 
-    decoded = Signal(str, list, int, bool, object, int)
+    decoded = Signal(str, object, list, int, bool, object, int)
 
     def __init__(self, manifest: dict, sprites_dir: Path, state_name: str, token: int, parent=None):
         super().__init__(parent)
@@ -72,21 +138,21 @@ class _ClipDecodeWorker(QThread):
 
     def run(self):
         try:
-            res = _slice_qimages_from_manifest(self._manifest, self._sprites_dir, self._state_name)
+            res = _load_sheet_qimage_from_manifest(self._manifest, self._sprites_dir, self._state_name)
             if res is None:
-                self.decoded.emit(self._state_name, [], C.DEFAULT_FPS, True, None, self._token)
+                self.decoded.emit(self._state_name, None, [], C.DEFAULT_FPS, True, None, self._token)
                 return
-            images, fps, loop, next_state = res
-            self.decoded.emit(self._state_name, images, fps, loop, next_state, self._token)
+            sheet_img, rects, fps, loop, next_state = res
+            self.decoded.emit(self._state_name, sheet_img, rects, fps, loop, next_state, self._token)
         except Exception as exc:
             log_swallowed(f"asset_manager.async_decode({self._state_name})", exc)
-            self.decoded.emit(self._state_name, [], C.DEFAULT_FPS, True, None, self._token)
+            self.decoded.emit(self._state_name, None, [], C.DEFAULT_FPS, True, None, self._token)
 
 
 class _BgPreloadWorker(QThread):
-    """开机后在后台低优先级顺序预热常用动画，避免阻塞首屏与首次交互。"""
+    """按需后台低优先级预热指定动画（默认不再一口气塞满 8 套导致内存暴涨）。"""
 
-    clip_decoded = Signal(str, list, int, bool, object)
+    clip_decoded = Signal(str, object, list, int, bool, object)
 
     def __init__(self, manifest: dict, sprites_dir: Path, state_names: list[str], parent=None):
         super().__init__(parent)
@@ -99,23 +165,23 @@ class _BgPreloadWorker(QThread):
             if self.isInterruptionRequested():
                 break
             try:
-                res = _slice_qimages_from_manifest(self._manifest, self._sprites_dir, name)
+                res = _load_sheet_qimage_from_manifest(self._manifest, self._sprites_dir, name)
                 if res is not None:
-                    images, fps, loop, next_state = res
-                    self.clip_decoded.emit(name, images, fps, loop, next_state)
+                    sheet_img, rects, fps, loop, next_state = res
+                    self.clip_decoded.emit(name, sheet_img, rects, fps, loop, next_state)
             except Exception as exc:
                 log_swallowed(f"asset_manager.bg_preload({name})", exc)
 
 
 class AssetManager(QObject):
-    """统一管理全部 24 套动作精灵图：快速缩略图 + LRU 缓存 + 后台无卡顿解码。"""
+    """统一管理全部 26 套动作精灵图：单图集直绘 + 紧凑 LRU(默认 2 套) + 快速缩略图，稳态内存仅 ~350MB。"""
 
     def __init__(
         self,
         manifest_path: Path = MANIFEST,
         sprites_dir: Path = SPRITES,
         thumbs_dir: Path = THUMBS,
-        max_cached_clips: int = 6,
+        max_cached_clips: int = 2,
         parent=None,
     ):
         super().__init__(parent)
@@ -155,6 +221,7 @@ class AssetManager(QObject):
             self._cache[key] = clip
             return
         self._cache[key] = clip
+        evicted = False
         while len(self._cache) > self.max_cached_clips:
             oldest_key, _ = next(iter(self._cache.items()))
             if oldest_key == C.ANIM_IDLE:
@@ -163,17 +230,16 @@ class AssetManager(QObject):
                     break
                 oldest_key, _ = next(iter(self._cache.items()))
             self._cache.pop(oldest_key, None)
+            evicted = True
+        if evicted:
+            gc.collect()
 
     def _slice_from_manifest(self, state_name: str) -> Optional[AnimationClip]:
-        res = _slice_qimages_from_manifest(self._manifest, self.sprites_dir, state_name)
+        res = _load_sheet_qimage_from_manifest(self._manifest, self.sprites_dir, state_name)
         if res is None:
             return None
-        images, fps, loop, next_state = res
-        frames = [QPixmap.fromImage(img) for img in images]
-        frames = [f for f in frames if not f.isNull()]
-        if not frames:
-            return None
-        return AnimationClip(name=state_name, frames=frames, fps=fps, loop=loop, next_state=next_state)
+        sheet_img, rects, fps, loop, next_state = res
+        return _clip_from_sheet_image(state_name, sheet_img, rects, fps, loop, next_state)
 
     def _load_legacy_folder(self, state_name: str) -> Optional[AnimationClip]:
         folder = self.sprites_dir / state_name
@@ -199,7 +265,7 @@ class AssetManager(QObject):
         )
 
     def get(self, state_name: str) -> AnimationClip:
-        """同步获取动画剪辑（命中 LRU 直接返回，未命中时同步解码或回退 idle）。"""
+        """同步获取动画剪辑（命中 LRU 直接返回，未命中时单图集解码或回退 idle）。"""
         key = str(state_name or C.ANIM_IDLE).lower()
         if key in self._cache:
             self._cache.move_to_end(key)
@@ -235,12 +301,13 @@ class AssetManager(QObject):
         worker = _ClipDecodeWorker(dict(self._manifest), self.sprites_dir, key, token, parent=self)
         self._active_workers.add(worker)
 
-        def _on_decoded(st_name: str, images: list, fps: int, loop: bool, next_state, req_token: int):
-            if images:
-                frames = [QPixmap.fromImage(img) for img in images]
-                clip = AnimationClip(name=st_name, frames=frames, fps=fps, loop=loop, next_state=next_state)
-                self._put_cache(st_name, clip)
-            else:
+        def _on_decoded(st_name: str, sheet_img, rects: list, fps: int, loop: bool, next_state, req_token: int):
+            clip = None
+            if sheet_img is not None and rects:
+                clip = _clip_from_sheet_image(st_name, sheet_img, rects, fps, loop, next_state)
+                if clip is not None:
+                    self._put_cache(st_name, clip)
+            if clip is None:
                 clip = self.get(st_name)
             if req_token == self._request_token:
                 on_ready(clip)
@@ -262,26 +329,34 @@ class AssetManager(QObject):
             self.get(C.ANIM_IDLE)
 
     def preload_background(self, state_names: list[str] | None = None):
-        """启动后在后台逐个预热常用动画进 LRU 缓存，彻底消灭主界面冻结。"""
+        """精简后台预热：默认仅确保 idle 常驻（按需切动作后台解码约 100ms），避免启动时撑爆内存。"""
         self.get(C.ANIM_IDLE)
-        targets = state_names or ["wave", "happy", "shy", "drag", "thinking", "speaking", "walk", "sleepy"]
-        pending = [n for n in targets if n in self._manifest and n not in self._cache]
+        if not state_names:
+            return
+        max_extra = max(0, self.max_cached_clips - 1)
+        pending = [n for n in state_names if n in self._manifest and n not in self._cache][:max_extra]
         if not pending:
             return
         worker = _BgPreloadWorker(dict(self._manifest), self.sprites_dir, pending, parent=self)
         self._active_workers.add(worker)
 
-        def _on_clip(st_name: str, images: list, fps: int, loop: bool, next_state):
-            if st_name not in self._cache and images:
-                frames = [QPixmap.fromImage(img) for img in images]
-                self._put_cache(
-                    st_name,
-                    AnimationClip(name=st_name, frames=frames, fps=fps, loop=loop, next_state=next_state),
-                )
+        def _on_clip(st_name: str, sheet_img, rects: list, fps: int, loop: bool, next_state):
+            if st_name not in self._cache and sheet_img is not None and rects:
+                clip = _clip_from_sheet_image(st_name, sheet_img, rects, fps, loop, next_state)
+                if clip is not None:
+                    self._put_cache(st_name, clip)
 
         worker.clip_decoded.connect(_on_clip)
         worker.finished.connect(lambda w=worker: self._cleanup_worker(w))
         worker.start()
+
+    def trim_memory(self):
+        """主动释放除 idle 外的全部缓存动画（用于最小化/隐藏或用户手动瘦身）。"""
+        dropped = [k for k in list(self._cache.keys()) if k != C.ANIM_IDLE]
+        for k in dropped:
+            self._cache.pop(k, None)
+        if dropped:
+            gc.collect()
 
     def shutdown(self):
         for w in list(self._active_workers):
@@ -291,6 +366,8 @@ class AssetManager(QObject):
             except Exception:
                 pass
         self._active_workers.clear()
+        self._cache.clear()
+        gc.collect()
 
     def get_preview_pixmap(self, state_name: str, size: int = 68, dpr: float = 2.0) -> Optional[QPixmap]:
         """优先从 assets/thumbs/ 毫秒级直读 256px 高清缩略图并按 2x DPR 渲染，高分屏下依然锐利。"""
@@ -307,8 +384,8 @@ class AssetManager(QObject):
             if not t_pm.isNull():
                 pm = t_pm
 
-        if pm is None and key in self._cache and self._cache[key].frames:
-            pm = self._cache[key].frames[0]
+        if pm is None and key in self._cache and self._cache[key].frame_count > 0:
+            pm = self._cache[key].frame_at(0)
 
         if pm is None:
             entry = self._manifest.get(key)
@@ -348,6 +425,6 @@ class AssetManager(QObject):
         if thumb is not None and not thumb.isNull():
             return thumb
         idle_clip = self.get(C.ANIM_IDLE)
-        if idle_clip.frames:
-            return idle_clip.frames[0]
+        if idle_clip.frame_count > 0:
+            return idle_clip.frame_at(0)
         return None

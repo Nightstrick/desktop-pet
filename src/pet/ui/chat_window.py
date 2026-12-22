@@ -30,7 +30,11 @@ from pet.core.logging import log_swallowed
 from pet.core.state_machine import STATE_META, parse_pet_state
 from pet.paths import UI_ASSETS
 from pet.ui.icons import make_icon
-from pet.ui.path_links import open_path_in_explorer, render_rich_html, strip_path_links
+from pet.ui.path_links import (
+    format_bilingual_plain,
+    open_path_in_explorer,
+    render_bilingual_html,
+)
 from pet.ui.theme import get_theme
 
 
@@ -84,6 +88,7 @@ class _ChatBannerHeader(QWidget):
     """顶部星夜窗边风景横幅 + 真白实时头像 + 拖动句柄与窗口操作按钮。"""
 
     pin_toggled = Signal()
+    tts_toggled = Signal()
     notes_clicked = Signal()
     timer_clicked = Signal()
     clear_clicked = Signal()
@@ -97,6 +102,8 @@ class _ChatBannerHeader(QWidget):
         self._pet_name = "真白"
         self._status_text = "连续对话 · 离线规则"
         self._pinned = True
+        self._tts_enabled = False
+        self._tts_speaking = False
         self._drag_offset: Optional[QPoint] = None
         self._banner_pm: Optional[QPixmap] = None
         self._load_banner()
@@ -124,6 +131,8 @@ class _ChatBannerHeader(QWidget):
         btn_row = QHBoxLayout()
         btn_row.setSpacing(4)
 
+        self.btn_tts = QPushButton("", self)
+        self.btn_tts.setToolTip("开启 / 关闭真白语音播报")
         self.btn_pin = QPushButton("", self)
         self.btn_pin.setToolTip("置顶 / 取消置顶")
         self.btn_notes = QPushButton("", self)
@@ -137,11 +146,12 @@ class _ChatBannerHeader(QWidget):
         self.btn_close = QPushButton("", self)
         self.btn_close.setToolTip("收起对话窗口 (Esc)")
 
-        for b in (self.btn_pin, self.btn_notes, self.btn_timer, self.btn_clear, self.btn_compact, self.btn_close):
+        for b in (self.btn_tts, self.btn_pin, self.btn_notes, self.btn_timer, self.btn_clear, self.btn_compact, self.btn_close):
             b.setFixedSize(28, 28)
             b.setCursor(Qt.CursorShape.PointingHandCursor)
             btn_row.addWidget(b)
 
+        self.btn_tts.clicked.connect(self.tts_toggled.emit)
         self.btn_pin.clicked.connect(self.pin_toggled.emit)
         self.btn_notes.clicked.connect(self.notes_clicked.emit)
         self.btn_timer.clicked.connect(self.timer_clicked.emit)
@@ -187,6 +197,11 @@ class _ChatBannerHeader(QWidget):
         self._pinned = bool(pinned)
         self._style_buttons()
 
+    def set_tts_state(self, enabled: bool, speaking: bool = False):
+        self._tts_enabled = bool(enabled)
+        self._tts_speaking = bool(speaking)
+        self._style_buttons()
+
     def apply_theme(self, theme_name: str):
         self._theme = get_theme(theme_name)
         self.lbl_name.setStyleSheet("color: #FFF9F0; background: transparent;")
@@ -195,6 +210,27 @@ class _ChatBannerHeader(QWidget):
         self.update()
 
     def _style_buttons(self):
+        if self._tts_speaking:
+            tts_bg = "rgba(255, 224, 150, 92)"
+            tts_color = "#FFE4B5"
+            tts_ic = "volume"
+            self.btn_tts.setToolTip("真白正在朗读中，点击停止/关闭语音")
+        elif self._tts_enabled:
+            tts_bg = "rgba(255, 255, 255, 58)"
+            tts_color = "#FFE4B5"
+            tts_ic = "volume"
+            self.btn_tts.setToolTip("真白语音播报已开启（点击关闭）")
+        else:
+            tts_bg = "rgba(255, 255, 255, 24)"
+            tts_color = "#D5D0E0"
+            tts_ic = "volume_off"
+            self.btn_tts.setToolTip("开启真白语音播报")
+        self.btn_tts.setIcon(make_icon(tts_ic, tts_color, 14))
+        self.btn_tts.setStyleSheet(
+            f"QPushButton {{ background: {tts_bg}; border: none; border-radius: 7px; }}"
+            f"QPushButton:hover {{ background: rgba(255, 255, 255, 76); }}"
+        )
+
         pin_bg = "rgba(255, 255, 255, 58)" if self._pinned else "rgba(255, 255, 255, 24)"
         pin_color = "#FFE4B5" if self._pinned else "#F7EFE6"
         self.btn_pin.setIcon(make_icon("pin", pin_color, 14))
@@ -332,6 +368,7 @@ class ChatWindow(QWidget):
     clear_requested = Signal()
     open_notes_requested = Signal()
     open_timer_requested = Signal()
+    tts_toggled = Signal()
     confirm_answered = Signal(bool)
 
     def __init__(self, asset_manager=None, parent=None):
@@ -345,6 +382,7 @@ class ChatWindow(QWidget):
         self._history_items: list[dict] = []
         self._last_render_key: tuple = ()
         self._follow_latest = True
+        self._rebuilding_scroll = False
         self._confirm_cb: Optional[Callable[[bool], None]] = None
         self._dot_phase = 0
 
@@ -366,6 +404,7 @@ class ChatWindow(QWidget):
 
         # 1. 顶部 Banner
         self.header = _ChatBannerHeader(asset_manager=self.assets, parent=self.frame_card)
+        self.header.tts_toggled.connect(self.tts_toggled.emit)
         self.header.pin_toggled.connect(self._toggle_pin)
         self.header.notes_clicked.connect(self.open_notes_requested.emit)
         self.header.timer_clicked.connect(self.open_timer_requested.emit)
@@ -394,6 +433,7 @@ class ChatWindow(QWidget):
         sb = self.scroll.verticalScrollBar()
         if sb is not None:
             sb.valueChanged.connect(self._on_scroll_changed)
+            sb.rangeChanged.connect(self._on_scroll_range_changed)
 
         card_lay.addWidget(self.scroll, 1)
 
@@ -584,7 +624,9 @@ class ChatWindow(QWidget):
         self._pet_name = str(name or "真白").strip() or "真白"
         self.header.set_pet_name(self._pet_name)
         self.editor.setPlaceholderText(f"和{self._pet_name}继续聊聊…（Enter 发送，Shift+Enter 换行）")
-        self._rebuild_messages(force=True)
+
+    def set_tts_state(self, enabled: bool, speaking: bool = False):
+        self.header.set_tts_state(enabled, speaking)
 
     def set_ai_status(self, state: str, label: str = ""):
         if state == "thinking":
@@ -611,6 +653,8 @@ class ChatWindow(QWidget):
             self._busy_timer.stop()
         self._update_send_state()
         self._rebuild_messages(force=True)
+        if not val and self.isVisible():
+            self.editor.setFocus()
 
     def _tick_busy_dots(self):
         if not self._busy or self._busy_label is None:
@@ -630,7 +674,13 @@ class ChatWindow(QWidget):
         return self.editor.toPlainText()
 
     def set_history(self, items: list[dict]):
-        self._history_items = list(items or [])
+        new_items = list(items or [])
+        had_new = len(new_items) != len(self._history_items) or (
+            bool(new_items) and bool(self._history_items) and new_items[-1] != self._history_items[-1]
+        )
+        self._history_items = new_items
+        if had_new:
+            self._follow_latest = True
         last_emo = "idle"
         for m in reversed(self._history_items):
             if m.get("role") == "assistant" and m.get("emotion"):
@@ -704,13 +754,23 @@ class ChatWindow(QWidget):
         self.editor.setFocus()
 
     def _on_scroll_changed(self, value: int):
+        if self._rebuilding_scroll:
+            return
         sb = self.scroll.verticalScrollBar()
         if sb is None:
             return
-        self._follow_latest = (sb.maximum() - value) <= 28
+        self._follow_latest = (sb.maximum() - value) <= 32
+
+    def _on_scroll_range_changed(self, _min_v: int, max_v: int):
+        if not self._follow_latest:
+            return
+        sb = self.scroll.verticalScrollBar()
+        if sb is not None and max_v >= 0:
+            sb.setValue(max_v)
 
     def _scroll_to_bottom_soon(self):
         QTimer.singleShot(0, self._scroll_to_bottom_now)
+        QTimer.singleShot(45, self._scroll_to_bottom_now)
 
     def _scroll_to_bottom_now(self):
         if not self._follow_latest:
@@ -718,6 +778,15 @@ class ChatWindow(QWidget):
         sb = self.scroll.verticalScrollBar()
         if sb is not None:
             sb.setValue(sb.maximum())
+
+    def _finish_rebuild_scroll(self, follow: bool, saved_value: int):
+        sb = self.scroll.verticalScrollBar()
+        if sb is not None:
+            if follow or self._follow_latest:
+                sb.setValue(sb.maximum())
+            else:
+                sb.setValue(min(saved_value, sb.maximum()))
+        self._rebuilding_scroll = False
 
     def _clear_messages_layout(self):
         self._busy_label = None
@@ -729,12 +798,12 @@ class ChatWindow(QWidget):
                 w.setParent(None)
                 w.deleteLater()
 
-    def _copy_message(self, text: str, btn: QPushButton):
+    def _copy_message(self, text: str, btn: QPushButton, spoken_text: str = "", zh_text: str = ""):
         from PySide6.QtWidgets import QApplication
 
         cb = QApplication.clipboard()
         if cb is not None:
-            cb.setText(strip_path_links(text))
+            cb.setText(format_bilingual_plain(text, spoken_text, zh_text))
         btn.setIcon(make_icon("check", self._theme["success"], 12))
         QTimer.singleShot(1100, lambda: btn.setIcon(make_icon("copy", self._theme["text_muted"], 12)))
 
@@ -766,15 +835,32 @@ class ChatWindow(QWidget):
         cl.setSpacing(4)
 
         raw_text = str(item.get("text", ""))
+        spoken_text = str(item.get("spoken_text", ""))
+        spoken_lang = str(item.get("spoken_lang", ""))
+        zh_text = str(item.get("zh_text", ""))
         lbl = QLabel(card)
         lbl.setFont(QFont("Microsoft YaHei", 9.8))
         lbl.setWordWrap(True)
         lbl.setTextFormat(Qt.TextFormat.RichText)
         lbl.setOpenExternalLinks(False)
         lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
-        lbl.setText(render_rich_html(raw_text, t["accent"], t["text"]))
+        lbl.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+        lbl.setText(
+            render_bilingual_html(
+                raw_text,
+                t["accent"],
+                t["text"],
+                muted_color=t["text_muted"],
+                spoken_text=spoken_text,
+                spoken_lang=spoken_lang,
+                zh_text=zh_text,
+            )
+        )
         lbl.linkActivated.connect(lambda link: open_path_in_explorer(link))
-        lbl.setStyleSheet("background: transparent; border: none;")
+        lbl.setStyleSheet(
+            f"QLabel {{ background: transparent; border: none;"
+            f" selection-background-color: {t['accent']}; selection-color: #FFFFFF; }}"
+        )
         cl.addWidget(lbl)
 
         col.addWidget(card)
@@ -791,10 +877,13 @@ class ChatWindow(QWidget):
         btn_cp = QPushButton("", row)
         btn_cp.setFixedSize(18, 18)
         btn_cp.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_cp.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         btn_cp.setToolTip("复制回复内容")
         btn_cp.setIcon(make_icon("copy", t["text_muted"], 11))
         btn_cp.setStyleSheet("QPushButton { background: transparent; border: none; border-radius: 4px; }")
-        btn_cp.clicked.connect(lambda _=False, s=raw_text, b=btn_cp: self._copy_message(s, b))
+        btn_cp.clicked.connect(
+            lambda _=False, s=raw_text, b=btn_cp, sp=spoken_text, zh=zh_text: self._copy_message(s, b, sp, zh)
+        )
         meta_row.addWidget(m_lbl)
         meta_row.addWidget(btn_cp)
         meta_row.addStretch(1)
@@ -828,6 +917,7 @@ class ChatWindow(QWidget):
         lbl.setFont(QFont("Microsoft YaHei", 9.8))
         lbl.setWordWrap(True)
         lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        lbl.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
         lbl.setText(raw_text)
         lbl.setStyleSheet("color: #FFFFFF; background: transparent; border: none;")
         cl.addWidget(lbl)
@@ -875,6 +965,8 @@ class ChatWindow(QWidget):
         key = (
             len(self._history_items),
             tail.get("text") if tail else "",
+            tail.get("spoken_text") if tail else "",
+            tail.get("zh_text") if tail else "",
             tail.get("time") if tail else "",
             self._busy,
             self._theme_name,
@@ -883,6 +975,11 @@ class ChatWindow(QWidget):
         if not force and key == self._last_render_key:
             return
         self._last_render_key = key
+
+        sb = self.scroll.verticalScrollBar()
+        was_following = self._follow_latest
+        saved_val = sb.value() if sb is not None else 0
+        self._rebuilding_scroll = True
 
         self._clear_messages_layout()
         t = self._theme
@@ -920,7 +1017,17 @@ class ChatWindow(QWidget):
             self.messages_lay.addWidget(self._build_busy_row())
 
         self.messages_lay.addStretch(1)
-        self._scroll_to_bottom_soon()
+        self._follow_latest = was_following
+        self.messages_lay.activate()
+        self.messages_host.adjustSize()
+        if sb is not None:
+            if was_following:
+                sb.setValue(sb.maximum())
+            else:
+                sb.setValue(min(saved_val, sb.maximum()))
+        QTimer.singleShot(0, lambda f=was_following, v=saved_val: self._finish_rebuild_scroll(f, v))
+        if was_following:
+            QTimer.singleShot(45, self._scroll_to_bottom_now)
 
     def paintEvent(self, event):
         p = QPainter(self)

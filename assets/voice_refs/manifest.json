@@ -1,0 +1,117 @@
+{
+  "default": "neutral",
+  "emotions": {
+    "neutral": {
+      "label": "日常温柔",
+      "file": "neutral.wav",
+      "source": "mashiro_05000750.wav",
+      "lang": "ja",
+      "text": "今宵の夜が明けるまで、私、あなたといっぱいお話したいな。",
+      "duration": 7.26,
+      "sample_rate": 32000,
+      "states": [
+        "idle",
+        "walk",
+        "wave",
+        "eat",
+        "drink_tea",
+        "read_book",
+        "coding",
+        "music",
+        "thinking",
+        "thinking_muse"
+      ]
+    },
+    "happy": {
+      "label": "开心雀跃",
+      "file": "happy.wav",
+      "source": "mashiro_05000840.wav",
+      "lang": "ja",
+      "text": "うん、その通りだね。とっても楽しみ！",
+      "duration": 5.7,
+      "sample_rate": 32000,
+      "states": [
+        "happy",
+        "excited",
+        "smug",
+        "peekaboo"
+      ]
+    },
+    "shy": {
+      "label": "害羞撒娇",
+      "file": "shy.wav",
+      "source": "mashiro_05002520.wav",
+      "lang": "ja",
+      "text": "うふふ、なんだかちょっと照れちゃうよねー。",
+      "duration": 6.12,
+      "sample_rate": 32000,
+      "states": [
+        "shy"
+      ]
+    },
+    "angry": {
+      "label": "鼓腮嗔怪",
+      "file": "angry.wav",
+      "source": "mashiro_05002730.wav",
+      "lang": "ja",
+      "text": "うぅぅ、もう、笑わないって言ったのに！ひどいよ、タイガの嘘つき！",
+      "duration": 9.21,
+      "sample_rate": 32000,
+      "states": [
+        "angry"
+      ]
+    },
+    "sad": {
+      "label": "委屈低落",
+      "file": "sad.wav",
+      "source": "mashiro_05008140.wav",
+      "lang": "ja",
+      "text": "情けないところを見せて、ごめん。",
+      "duration": 4.57,
+      "sample_rate": 32000,
+      "states": [
+        "sad"
+      ]
+    },
+    "curious": {
+      "label": "惊喜好奇",
+      "file": "curious.wav",
+      "source": "mashiro_05003110.wav",
+      "lang": "ja",
+      "text": "でもすごいね、赤ちゃんの頃のこと、ずっと忘れずいられるなんて！",
+      "duration": 5.9,
+      "sample_rate": 32000,
+      "states": [
+        "curious",
+        "surprised"
+      ]
+    },
+    "sleepy": {
+      "label": "犯困轻柔",
+      "file": "sleepy.wav",
+      "source": "mashiro_05003310.wav",
+      "lang": "ja",
+      "text": "せめて今は、夢の中だけでも……",
+      "duration": 4.82,
+      "sample_rate": 32000,
+      "states": [
+        "sleepy",
+        "sleep",
+        "stretch"
+      ]
+    },
+    "tender": {
+      "label": "温柔提醒",
+      "file": "tender.wav",
+      "source": "mashiro_05005460.wav",
+      "lang": "ja",
+      "text": "私もあなたが大好きだよ、タイガ。",
+      "duration": 5.29,
+      "sample_rate": 32000,
+      "states": [
+        "reminder",
+        "timer_done"
+      ]
+    }
+  }
+}

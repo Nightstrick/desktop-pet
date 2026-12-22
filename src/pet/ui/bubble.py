@@ -7,7 +7,11 @@ from PySide6.QtWidgets import QApplication, QLabel, QPushButton, QWidget
 
 from pet.core.logging import log_swallowed
 from pet.ui.icons import make_icon
-from pet.ui.path_links import open_path_in_explorer, render_rich_html, strip_path_links
+from pet.ui.path_links import (
+    format_bilingual_plain,
+    open_path_in_explorer,
+    render_bilingual_html,
+)
 from pet.ui.theme import get_theme
 
 DEFAULT_MS = 4000
@@ -33,11 +37,15 @@ class Bubble(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
 
         self._text = ""
+        self._spoken_text = ""
+        self._spoken_lang = ""
+        self._zh_text = ""
         self._plain_text = ""
         self._font = QFont("Microsoft YaHei")
         self._font.setPointSizeF(10.5)
         self._theme = get_theme("snow_blue")
         self._last_ms = DEFAULT_MS
+        self._pinned_for_speech = False
         self.setFont(self._font)
 
         self._label = QLabel(self)
@@ -45,7 +53,8 @@ class Bubble(QWidget):
         self._label.setTextFormat(Qt.TextFormat.RichText)
         self._label.setWordWrap(True)
         self._label.setOpenExternalLinks(False)
-        self._label.setTextInteractionFlags(Qt.TextInteractionFlag.LinksAccessibleByMouse)
+        self._label.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
+        self._label.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
         self._label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         self._label.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self._label.setStyleSheet("background: transparent; border: none;")
@@ -53,7 +62,7 @@ class Bubble(QWidget):
 
         self._hide_timer = QTimer(self)
         self._hide_timer.setSingleShot(True)
-        self._hide_timer.timeout.connect(self.hide)
+        self._hide_timer.timeout.connect(self._on_hide_timeout)
 
         self._fade_anim = QPropertyAnimation(self, b"windowOpacity", self)
         self._fade_anim.setDuration(140)
@@ -80,6 +89,10 @@ class Bubble(QWidget):
 
     def _apply_theme_styles(self):
         t = self._theme
+        self._label.setStyleSheet(
+            f"QLabel {{ background: transparent; border: none;"
+            f" selection-background-color: {t['accent']}; selection-color: #FFFFFF; }}"
+        )
         self.btn_copy.setIcon(make_icon("copy", t["text_muted"], 12))
         self.btn_close.setIcon(make_icon("close", t["text_muted"], 12))
         btn_qss = (
@@ -94,35 +107,59 @@ class Bubble(QWidget):
 
     def _render_label_html(self) -> str:
         t = self._theme
-        html_str = render_rich_html(self._text, t["accent"], t["text"])
+        html_str = render_bilingual_html(
+            self._text,
+            t["accent"],
+            t["text"],
+            muted_color=t["text_muted"],
+            spoken_text=self._spoken_text,
+            spoken_lang=self._spoken_lang,
+            zh_text=self._zh_text,
+        )
         self._label.setText(html_str)
         return html_str
 
     def _copy_text(self):
         cb = QApplication.clipboard()
         if cb is not None:
-            cb.setText(self._plain_text or self._text)
+            selected = self._label.selectedText().strip() if self._label.hasSelectedText() else ""
+            cb.setText(selected or self._plain_text or self._text)
         self.btn_copy.setIcon(make_icon("check", self._theme["success"], 12))
         QTimer.singleShot(1100, lambda: self.btn_copy.setIcon(make_icon("copy", self._theme["text_muted"], 12)))
 
-    def show_text(self, text: str, ms: int = DEFAULT_MS):
+    def show_text(
+        self,
+        text: str,
+        ms: int = DEFAULT_MS,
+        *,
+        spoken_text: str = "",
+        spoken_lang: str = "",
+        zh_text: str = "",
+    ):
         text = str(text or "").strip()
         if not text:
             return
         self._text = text
-        self._plain_text = strip_path_links(text)
+        self._spoken_text = str(spoken_text or "").strip()
+        self._spoken_lang = str(spoken_lang or "").strip()
+        self._zh_text = str(zh_text or "").strip()
+        self._plain_text = format_bilingual_plain(text, self._spoken_text, self._zh_text)
         html_str = self._render_label_html()
 
         has_links = "petpath://" in html_str
-        base_ms = max(1200, int(ms))
-        self._last_ms = max(base_ms, 9500) if has_links else base_ms
+        is_bilingual = bool(self._spoken_text and self._zh_text and self._spoken_text != self._zh_text)
+        pin_mode = int(ms) <= 0
+        self._pinned_for_speech = pin_mode
+        if not pin_mode:
+            base_ms = max(1200, int(ms))
+            self._last_ms = max(base_ms, 9500) if has_links else base_ms
         self.btn_copy.setIcon(make_icon("copy", self._theme["text_muted"], 12))
 
         doc = QTextDocument()
         doc.setDefaultFont(self._font)
         doc.setDocumentMargin(0)
         doc.setHtml(html_str)
-        max_text_w = 340
+        max_text_w = 372 if is_bilingual else 340
         doc.setTextWidth(max_text_w)
         text_w = min(max_text_w, max(64, int(math.ceil(doc.idealWidth()))))
         doc.setTextWidth(text_w)
@@ -138,7 +175,10 @@ class Bubble(QWidget):
         self.btn_copy.raise_()
         self.btn_close.raise_()
 
-        self._hide_timer.start(self._last_ms)
+        if pin_mode:
+            self._hide_timer.stop()
+        else:
+            self._hide_timer.start(self._last_ms)
         if self.isVisible():
             self._fade_anim.stop()
             self.setWindowOpacity(1.0)
@@ -154,6 +194,31 @@ class Bubble(QWidget):
             self._fade_anim.start()
             self.update()
 
+    def _should_stay_visible(self) -> bool:
+        if self._pinned_for_speech or self.underMouse() or self._label.hasSelectedText():
+            return True
+        return QApplication.activePopupWidget() is not None
+
+    def _on_hide_timeout(self):
+        if self._should_stay_visible():
+            self._hide_timer.start(1800)
+            return
+        self.hide()
+
+    def release_speech_pin(self, grace_ms: int = 1800):
+        """语音播报结束后解除驻留锁定，优雅延时关闭气泡。"""
+        self._pinned_for_speech = False
+        if self.isVisible() and not self._should_stay_visible():
+            has_links = "petpath://" in (self._label.text() or "")
+            delay = max(int(grace_ms), 6500) if has_links else max(600, int(grace_ms))
+            self._hide_timer.start(delay)
+
+    def hideEvent(self, event):
+        self._pinned_for_speech = False
+        if self._hide_timer.isActive():
+            self._hide_timer.stop()
+        super().hideEvent(event)
+
     def enterEvent(self, event):
         if self._hide_timer.isActive():
             self._hide_timer.stop()
@@ -164,9 +229,14 @@ class Bubble(QWidget):
         super().enterEvent(event)
 
     def leaveEvent(self, event):
+        # 右键打开文本复制菜单时会短暂触发 leaveEvent，此时保持气泡与按钮不被误隐藏
+        if QApplication.activePopupWidget() is not None:
+            super().leaveEvent(event)
+            return
         self.btn_copy.hide()
         self.btn_close.hide()
-        self._hide_timer.start(2200)
+        if not self._pinned_for_speech and not self._label.hasSelectedText():
+            self._hide_timer.start(2200)
         super().leaveEvent(event)
 
     def paintEvent(self, event):

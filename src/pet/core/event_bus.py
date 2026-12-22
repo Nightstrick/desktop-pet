@@ -60,3 +60,4 @@ EVENT_CONFIG_CHANGED = "app.config_changed"   # 配置更新并保存
 EVENT_PLAY_ANIMATION = "pet.play_animation"   # 手动点播某个动作动画
 EVENT_CHAT_HISTORY_UPDATED = "agent.history_updated"  # 对话记忆/历史刷新
 EVENT_NOTES_UPDATED = "notes.updated"         # 记事/待办/日程发生增删改
+EVENT_TTS_STATE = "tts.state"                 # TTS 朗读状态变更：speaking(bool), emotion(str), text(str)

@@ -283,6 +283,32 @@ def draw_icon(p: QPainter, name: str, size: float, color: QColor):
         p.setBrush(color)
         p.drawEllipse(pt(8.0, 12.2), 1.0 * s, 1.0 * s)
 
+    elif name == "volume":
+        path = QPainterPath()
+        path.moveTo(2.4 * s, 6.2 * s)
+        path.lineTo(5.2 * s, 6.2 * s)
+        path.lineTo(8.6 * s, 3.2 * s)
+        path.lineTo(8.6 * s, 12.8 * s)
+        path.lineTo(5.2 * s, 9.8 * s)
+        path.lineTo(2.4 * s, 9.8 * s)
+        path.closeSubpath()
+        p.drawPath(path)
+        p.drawArc(QRectF(8.6 * s, 5.4 * s, 3.0 * s, 5.2 * s), -55 * 16, 110 * 16)
+        p.drawArc(QRectF(9.6 * s, 3.6 * s, 4.4 * s, 8.8 * s), -55 * 16, 110 * 16)
+
+    elif name == "volume_off":
+        path = QPainterPath()
+        path.moveTo(2.4 * s, 6.2 * s)
+        path.lineTo(5.2 * s, 6.2 * s)
+        path.lineTo(8.6 * s, 3.2 * s)
+        path.lineTo(8.6 * s, 12.8 * s)
+        path.lineTo(5.2 * s, 9.8 * s)
+        path.lineTo(2.4 * s, 9.8 * s)
+        path.closeSubpath()
+        p.drawPath(path)
+        ln(10.6, 5.8, 13.8, 10.2)
+        ln(13.8, 5.8, 10.6, 10.2)
+
 
 def make_icon_pixmap(name: str, color: str, size: int = 16, dpr: float = 2.0) -> QPixmap:
     phys = max(16, int(round(size * dpr)))
