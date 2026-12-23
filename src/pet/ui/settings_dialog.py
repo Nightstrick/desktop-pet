@@ -47,8 +47,10 @@ from pet.services.tts_service import (
     SAMPLE_SENTENCES,
     TTS_EMOTION_STYLES,
     TTS_GSV_IDLE_OPTIONS,
+    TTS_GSV_MEM_GUARD_OPTIONS,
     TTS_LANGUAGES,
     TTSService,
+    get_system_memory_usage,
     normalize_tts_language,
 )
 from pet.skills.base import REGISTRY
@@ -217,7 +219,7 @@ class _GSVActionWorker(QThread):
             if self.action == "stop":
                 stopped = self.tts_service.stop_local_gsv(include_external=True)
                 msg = (
-                    "已停止本地 GPT-SoVITS 服务并释放提交内存与显存（下次说话可自动按需唤醒）。"
+                    "已停止本地 GPT-SoVITS 服务并释放提交内存与显存（下次点语音键时再拉起）。"
                     if stopped
                     else "当前未检测到运行中的本地 GPT-SoVITS 服务。"
                 )
@@ -1084,22 +1086,44 @@ class SettingsDialog(QDialog):
 
         self.sw_gsv_autostart = self._add_toggle_row(
             self.panel_tts_gsv,
-            "启动桌宠时后台自动拉起本地服务",
-            "会常驻约 8 GB 提交内存与 2.4 GB 显存；建议关闭，改用下方的「按需唤醒 + 空闲自动休眠」",
+            "启动桌宠时自动拉起本地服务",
+            "默认关闭：平时 0 内存占用，点击右键浮盘或对话窗的语音键时才拉起本地模型",
         )
         self.sw_gsv_on_demand = self._add_toggle_row(
             self.panel_tts_gsv,
-            "休眠或未启动时，说话自动按需唤醒",
-            "推荐开启：平时不占内存与显存，真白需要开口说话时自动后台拉起本地语音服务",
+            "模型意外离线时说话自动重拉",
+            "默认关闭：严格仅在打开语音键时拉起模型；开启后若模型意外退出则在开口时自动重拉",
         )
         self.seg_gsv_idle_unload = SegmentedControl(
             list(TTS_GSV_IDLE_OPTIONS),
-            15,
+            30,
             theme=get_theme(self._theme_name),
             parent=page,
         )
         self._segments.append(self.seg_gsv_idle_unload)
-        self._add_control_row(self.panel_tts_gsv, "空闲自动休眠释放内存", self.seg_gsv_idle_unload)
+        self._add_control_row(self.panel_tts_gsv, "空闲自动关闭（含语音键）", self.seg_gsv_idle_unload)
+
+        self.seg_gsv_mem_guard = SegmentedControl(
+            list(TTS_GSV_MEM_GUARD_OPTIONS),
+            95,
+            theme=get_theme(self._theme_name),
+            parent=page,
+        )
+        self._segments.append(self.seg_gsv_mem_guard)
+        self._add_control_row(self.panel_tts_gsv, "内存 / 提交过高自动关闭", self.seg_gsv_mem_guard)
+
+        w_mem_hint, l_mem_hint = self._make_row_widget()
+        ram_p, commit_p, _, _ = get_system_memory_usage()
+        mem_text = (
+            f"当前系统占用：物理内存 {ram_p:.0f}% · 提交内存 {commit_p:.0f}%（持续超过阈值约 45 秒将自动关模型并关语音键）"
+            if (ram_p > 0 or commit_p > 0)
+            else "当系统物理内存或提交内存持续超过阈值约 45 秒时，自动关闭语音键并释放本地模型。"
+        )
+        self.lbl_gsv_mem_hint = QLabel(mem_text, w_mem_hint)
+        self.lbl_gsv_mem_hint.setProperty("class", "Muted")
+        self.lbl_gsv_mem_hint.setWordWrap(True)
+        l_mem_hint.addWidget(self.lbl_gsv_mem_hint, 1)
+        self.panel_tts_gsv.add_row(w_mem_hint)
 
         w_gsv_act, l_gsv_act = self._make_row_widget()
         self.btn_gsv_start = QPushButton(" 启动本地服务", w_gsv_act)
@@ -1690,10 +1714,13 @@ class SettingsDialog(QDialog):
         sm = int(c.get("tts_gsv_streaming_mode", 1) if c.get("tts_gsv_streaming_mode") is not None else 1)
         self.seg_gsv_stream.setValue(sm if sm in (0, 1, 2) else 1)
         self.sw_gsv_autostart.setChecked(bool(c.get("tts_gsv_auto_start", False)))
-        self.sw_gsv_on_demand.setChecked(True if c.get("tts_gsv_on_demand_wake") is None else bool(c.get("tts_gsv_on_demand_wake")))
-        idle_m = int(c.get("tts_gsv_idle_unload_minutes") if c.get("tts_gsv_idle_unload_minutes") is not None else 15)
+        self.sw_gsv_on_demand.setChecked(bool(c.get("tts_gsv_on_demand_wake", False)))
+        idle_m = int(c.get("tts_gsv_idle_unload_minutes") if c.get("tts_gsv_idle_unload_minutes") is not None else 30)
         valid_idle = {v for _, v in TTS_GSV_IDLE_OPTIONS}
-        self.seg_gsv_idle_unload.setValue(idle_m if idle_m in valid_idle else 15)
+        self.seg_gsv_idle_unload.setValue(idle_m if idle_m in valid_idle else 30)
+        mem_g = int(c.get("tts_gsv_mem_guard_percent") if c.get("tts_gsv_mem_guard_percent") is not None else 95)
+        valid_mem = {v for _, v in TTS_GSV_MEM_GUARD_OPTIONS}
+        self.seg_gsv_mem_guard.setValue(mem_g if mem_g in valid_mem else 95)
 
         self.ed_gem_key.setText(str(c.get("tts_gemini_api_key", "") or ""))
         self.cmb_gem_model.setCurrentText(str(c.get("tts_gemini_model", "gemini-2.5-flash-preview-tts") or "gemini-2.5-flash-preview-tts"))
@@ -1974,7 +2001,10 @@ class SettingsDialog(QDialog):
             "tts_gsv_auto_start": self.sw_gsv_autostart.isChecked(),
             "tts_gsv_on_demand_wake": self.sw_gsv_on_demand.isChecked(),
             "tts_gsv_idle_unload_minutes": int(
-                self.seg_gsv_idle_unload.value() if self.seg_gsv_idle_unload.value() is not None else 15
+                self.seg_gsv_idle_unload.value() if self.seg_gsv_idle_unload.value() is not None else 30
+            ),
+            "tts_gsv_mem_guard_percent": int(
+                self.seg_gsv_mem_guard.value() if self.seg_gsv_mem_guard.value() is not None else 95
             ),
             "tts_gemini_api_key": self.ed_gem_key.text().strip(),
             "tts_gemini_model": self.cmb_gem_model.currentText().strip() or "gemini-2.5-flash-preview-tts",
@@ -1986,12 +2016,17 @@ class SettingsDialog(QDialog):
             "tts_openai_voice": self.ed_oai_tts_voice.text().strip() or "nova",
         }
 
+    def sync_tts_enabled(self, enabled: bool):
+        """外部自动关闭或快捷键切换语音状态时，实时同步设置面板中的开关显示。"""
+        if hasattr(self, "sw_tts_enabled"):
+            self.sw_tts_enabled.setChecked(bool(enabled))
+
     def _run_gsv_action(self, action: str):
         if self._gsv_worker is not None and self._gsv_worker.isRunning():
             return
         self.btn_gsv_start.setEnabled(False)
         self.btn_gsv_stop.setEnabled(False)
-        self.lbl_tts_status.setText("正在后台启动本地 GPT-SoVITS 并切换 v5turbo 权重（约 20 秒）…" if action == "start" else "正在停止本地服务…")
+        self.lbl_tts_status.setText("正在后台启动本地 GPT-SoVITS（单次直载目标权重）…" if action == "start" else "正在停止本地服务…")
         w = _GSVActionWorker(self.tts, action, self._collect_tts_dict(), parent=self)
         w.done.connect(self._on_gsv_action_done)
         w.finished.connect(lambda: setattr(self, "_gsv_worker", None))

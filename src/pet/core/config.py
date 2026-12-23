@@ -73,8 +73,9 @@ DEFAULTS = {
     "tts_gsv_sovits_weights": "SoVITS_weights_v5turbo/mashiro_e4_s3212_l32.pth",
     "tts_gsv_streaming_mode": 1,      # 1=高音质按句流式(~1.1s首包) / 2=块流式 / 0=非流式
     "tts_gsv_auto_start": False,      # 启动桌宠时是否自动后台拉起本地 GPT-SoVITS
-    "tts_gsv_on_demand_wake": True,   # 本地语音休眠/未启动时，需要说话自动按需唤醒
-    "tts_gsv_idle_unload_minutes": 15,# 本地 GPT-SoVITS 空闲多少分钟后自动休眠释放提交内存与显存（0=不休眠）
+    "tts_gsv_on_demand_wake": False,  # 默认仅打开语音键时拉起；开启后模型意外离线时说话会自动重拉
+    "tts_gsv_idle_unload_minutes": 30,# 本地 GPT-SoVITS 空闲多少分钟后自动关闭语音并释放内存与显存（0=不关闭）
+    "tts_gsv_mem_guard_percent": 95,  # 系统物理内存或提交内存持续超过该百分比时自动关闭语音与模型（0=关闭）
     "tts_gsv_ref_audio": "",          # 手动覆写参考音频（留空则使用情绪语音库）
     "tts_gsv_ref_text": "",
     "tts_gsv_ref_lang": "ja",

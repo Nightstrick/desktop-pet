@@ -60,10 +60,11 @@ from pet.ui.tray import Tray
 
 
 class _TTSStateBridge(QObject):
-    """跨线程安全桥接：把 TTS 工作线程的阶段变更（synthesizing / playing / idle）与通知安全投递回 Qt 主线程。"""
+    """跨线程安全桥接：把 TTS 工作线程的阶段变更（synthesizing / playing / idle / auto_off）与启动结果安全投递回 Qt 主线程。"""
 
-    changed = Signal(str, int, str, str, str)
+    changed = Signal(str, int, str, str, str, str)
     notice = Signal(str)
+    gsv_launch_done = Signal(int, bool, str)
 
 
 class _CampusConnectWorker(QThread):
@@ -124,6 +125,9 @@ class PetApp:
         self._tts_bridge = _TTSStateBridge(self.window)
         self._tts_bridge.changed.connect(self._on_tts_state_ui)
         self._tts_bridge.notice.connect(lambda msg: self.show_bubble(msg, ms=4200))
+        self._tts_bridge.gsv_launch_done.connect(self._on_gsv_launch_done)
+        self._gsv_launch_seq: int = 0
+        self._gsv_launch_cancel: threading.Event | None = None
         self._pending_tts_bubble: dict | None = None
         self._active_speech_req_id: int = 0
         self._tts_bubble_guard = QTimer(self.window)
@@ -301,14 +305,20 @@ class PetApp:
 
     def apply_settings(self):
         """设置保存后的全量热重载（零重启生效）。"""
+        was_enabled = bool(self.tts.enabled)
         self._apply_visual_settings(dict(self.config.data))
         self.behavior.apply_config(self.config)
         self._last_todo_periodic_ts = time.monotonic()
         self.llm = create_llm(self.config)
         self.llm_online = self._probe_llm_online()
         self.agent.apply_config(self.llm, self.config)
+        new_enabled = bool(self.config.get("tts_enabled", False))
+        provider = str(self.config.get("tts_provider", "gpt_sovits") or "gpt_sovits").lower()
         self.tts.apply_config(self.config)
-        self._on_tts_state_ui("playing" if self.tts.is_speaking else "idle", self._active_speech_req_id, "", "", "")
+        if provider == "gpt_sovits" and was_enabled != new_enabled:
+            self.set_tts_enabled(new_enabled)
+        else:
+            self._sync_tts_buttons()
         self._update_ai_status_dot()
         self.hotkey_service.register(str(self.config.get("global_hotkey", "Alt+Space") or "Alt+Space"))
         log.info("偏好设置已全部热更新生效")
@@ -336,12 +346,13 @@ class PetApp:
         bus.on(EVENT_CONFIG_CHANGED, lambda **kw: self.apply_settings())
         bus.on(
             EVENT_TTS_STATE,
-            lambda phase="idle", req_id=0, emotion="", spoken_text="", lang="", **kw: self._tts_bridge.changed.emit(
+            lambda phase="idle", req_id=0, emotion="", spoken_text="", lang="", text="", **kw: self._tts_bridge.changed.emit(
                 str(phase or "idle"),
                 int(req_id or 0),
                 str(emotion or ""),
                 str(spoken_text or ""),
                 str(lang or ""),
+                str(text or ""),
             ),
         )
 
@@ -391,13 +402,13 @@ class PetApp:
                 self.show_bubble(bubble_text, ms=ms, spoken_text=bub_spoken, spoken_lang=bub_lang, zh_text=bub_zh)
             return
 
-        # 若本地 GPT-SoVITS 当前休眠或未启动：
-        # - 具备按需唤醒能力时，先立刻展示气泡文字不阻塞用户，同时后台自动唤醒语音模型后开声
-        # - 否则直接展示气泡并返回
+        # 若本地 GPT-SoVITS 当前尚未就绪：
+        # - 若正在由语音键拉起途中，或用户显式开启了按需重拉，则先立刻展示文字气泡不阻塞，再等模型就绪播报
+        # - 否则直接展示文字气泡，绝不背着用户偷偷拉起大模型
         provider = str(self.config.get("tts_provider", "gpt_sovits") or "gpt_sovits").lower()
         need_cold_wake = False
         if provider == "gpt_sovits" and not self.tts.is_local_gsv_running():
-            if not self.tts.can_auto_wake_local_gsv():
+            if not self.tts.is_local_gsv_starting() and not self.tts.can_auto_wake_local_gsv():
                 if emotion:
                     self._trigger_emotion(emotion)
                 if show_bubble and bubble_text:
@@ -461,9 +472,42 @@ class PetApp:
                 zh_text=item.get("zh_text", ""),
             )
 
-    def _on_tts_state_ui(self, phase: str, req_id: int, emotion: str, spoken_text: str = "", lang: str = ""):
-        speaking = phase == "playing"
-        self.chat_window.set_tts_state(self.tts.enabled, speaking)
+    def _sync_tts_buttons(self, loading_override: bool | None = None):
+        """统一同步连续对话窗、右键浮盘与偏好设置中的语音开关及加载态。"""
+        enabled = bool(self.tts.enabled)
+        speaking = bool(self.tts.is_speaking)
+        loading = self.tts.is_local_gsv_starting() if loading_override is None else bool(loading_override)
+        self.chat_window.set_tts_state(enabled, speaking, loading)
+        if self.quick_menu.isVisible():
+            self.quick_menu.set_tts_state(enabled, self.tts.language, loading)
+        if self._settings_dlg is not None and self._settings_dlg.isVisible():
+            self._settings_dlg.sync_tts_enabled(enabled)
+
+    def _on_tts_state_ui(
+        self,
+        phase: str,
+        req_id: int,
+        emotion: str,
+        spoken_text: str = "",
+        lang: str = "",
+        text: str = "",
+    ):
+        if phase == "auto_off":
+            self._tts_bubble_guard.stop()
+            self._pending_tts_bubble = None
+            self.bubble.release_speech_pin(1200)
+            self.config.set("tts_enabled", False)
+            self.config.save()
+            self.tts.apply_config(self.config)
+            self.assets.trim_memory()
+            self._sync_tts_buttons(loading_override=False)
+            notice = text or "💤 已自动关闭本地语音模型与语音开关，释放内存与显存"
+            self.show_bubble(notice, ms=5200)
+            if not self.window.isVisible():
+                self.tray.notify("真白 · 语音已自动关闭", notice)
+            return
+
+        self._sync_tts_buttons()
 
         if phase == "playing":
             self._active_speech_req_id = req_id
@@ -531,15 +575,35 @@ class PetApp:
         self.set_tts_enabled(not self.tts.enabled)
 
     def release_tts_memory(self):
-        """一键休眠本地 GPT-SoVITS 并清理桌宠多余动画缓存，立刻释放提交内存与显存。"""
+        """一键关闭本地 GPT-SoVITS 并同步关闭语音开关，清理桌宠多余动画缓存，立刻释放提交内存与显存。"""
+        self._gsv_launch_seq += 1
+        my_seq = self._gsv_launch_seq
+        if self._gsv_launch_cancel is not None:
+            self._gsv_launch_cancel.set()
+            self._gsv_launch_cancel = None
+
+        provider = str(self.config.get("tts_provider", "gpt_sovits") or "gpt_sovits").lower()
+        if provider == "gpt_sovits" and self.tts.enabled:
+            self._tts_bubble_guard.stop()
+            self._pending_tts_bubble = None
+            self.tts.stop()
+            self.bubble.release_speech_pin(1200)
+            self.config.set("tts_enabled", False)
+            self.config.save()
+            self.tts.apply_config(self.config)
+        self._sync_tts_buttons(loading_override=False)
         self.assets.trim_memory()
 
         def _bg():
+            if self._gsv_launch_seq != my_seq:
+                return
             stopped = self.tts.stop_local_gsv(include_external=True)
+            if self._gsv_launch_seq != my_seq:
+                return
             msg = (
-                "🧹 已休眠本地语音服务并释放提交内存与显存（下次说话会自动按需唤醒）"
+                "🧹 已关闭本地语音模型与语音开关，释放提交内存与显存（下次点语音键再拉起）"
                 if stopped
-                else "🧹 已清理桌宠多余动画缓存（本地语音服务当前未运行）"
+                else "🧹 已关闭语音开关并清理多余动画缓存（本地语音模型当前未运行）"
             )
             self._tts_bridge.notice.emit(msg)
 
@@ -550,29 +614,103 @@ class PetApp:
         self.config.set("tts_language", code)
         self.config.save()
         self.tts.apply_config(self.config)
+        if self.quick_menu.isVisible():
+            self.quick_menu.set_tts_state(self.tts.enabled, code, self.tts.is_local_gsv_starting())
+        # 若本地语音模型正运行中，后台静默预热新语种 G2P（~1s），消除切语后第一句卡顿
+        if (
+            self.tts.enabled
+            and str(self.config.get("tts_provider", "gpt_sovits") or "gpt_sovits").lower() == "gpt_sovits"
+            and self.tts.is_local_gsv_running()
+        ):
+            threading.Thread(
+                target=lambda lg=code: self.tts.warmup_local_gsv(target_lang=lg),
+                daemon=True,
+                name="WarmupTTSLang",
+            ).start()
         labels = {"zh": "中文", "ja": "日本語", "en": "English"}
         extra = "（回复将自动提供双语对照）" if code in ("ja", "en") and bool(self.config.get("tts_bilingual_text", True)) else ""
         self.show_bubble(f"🌐 真白语音语言已切换为「{labels.get(code, code)}」{extra}", ms=2800)
 
+    def _on_gsv_launch_done(self, seq: int, ok: bool, msg: str):
+        if seq != self._gsv_launch_seq or not self.tts.enabled:
+            # 启动途中已被用户取消/关闭，若刚拉起成功则顺手后台关掉防残留
+            if ok and not self.tts.enabled:
+                threading.Thread(
+                    target=lambda: self.tts.stop_local_gsv(include_external=False),
+                    daemon=True,
+                    name="CleanupCancelledGSV",
+                ).start()
+            self._sync_tts_buttons(loading_override=False)
+            return
+
+        self._gsv_launch_cancel = None
+        if ok:
+            self._sync_tts_buttons(loading_override=False)
+            self.show_bubble(f"✨ 真白语音已就绪（{msg}）", ms=3200)
+        else:
+            self.config.set("tts_enabled", False)
+            self.config.save()
+            self.tts.apply_config(self.config)
+            self._sync_tts_buttons(loading_override=False)
+            self.show_bubble(f"⚠️ 启动本地语音模型失败：{msg}（已自动关闭语音开关）", ms=5500)
+
     def set_tts_enabled(self, enabled: bool):
         val = bool(enabled)
+        provider = str(self.config.get("tts_provider", "gpt_sovits") or "gpt_sovits").lower()
+
+        self._gsv_launch_seq += 1
+        my_seq = self._gsv_launch_seq
+        if self._gsv_launch_cancel is not None:
+            self._gsv_launch_cancel.set()
+            self._gsv_launch_cancel = None
+
         self.config.set("tts_enabled", val)
         self.config.save()
         self.tts.apply_config(self.config)
-        self._on_tts_state_ui("playing" if self.tts.is_speaking else "idle", self._active_speech_req_id, "", "", "")
+
         if val:
-            provider = str(self.config.get("tts_provider", "gpt_sovits") or "gpt_sovits")
-            if provider == "gpt_sovits" and not self.tts.is_local_gsv_running():
-                self.show_bubble("🔊 已开启语音播报！正在后台准备本地真白语音引擎…", ms=3800)
-                threading.Thread(target=self.tts.start_local_gsv, daemon=True).start()
+            if provider == "gpt_sovits":
+                if self.tts.is_local_gsv_running():
+                    self.tts.touch_activity()
+                    threading.Thread(target=self.tts.warmup_local_gsv, daemon=True, name="WarmupExistingGSV").start()
+                    self._sync_tts_buttons(loading_override=False)
+                    self.show_bubble("🔊 真白语音已开启，本地模型已就绪~", ms=2400)
+                else:
+                    cancel_ev = threading.Event()
+                    self._gsv_launch_cancel = cancel_ev
+                    self._sync_tts_buttons(loading_override=True)
+                    self.show_bubble("🔊 已开启语音，正在拉起本地真白语音模型…", ms=4800)
+
+                    def _launch():
+                        ok, msg = self.tts.start_local_gsv(cancel_ev=cancel_ev)
+                        self._tts_bridge.gsv_launch_done.emit(my_seq, ok, msg)
+
+                    threading.Thread(target=_launch, daemon=True, name="ManualStartGSV").start()
             else:
+                self._sync_tts_buttons(loading_override=False)
                 self.show_bubble("🔊 真白语音播报已开启~", ms=2400)
         else:
             self._tts_bubble_guard.stop()
             self._pending_tts_bubble = None
             self.tts.stop()
             self.bubble.release_speech_pin(1200)
-            self.show_bubble("🔇 真白已切回静音模式~", ms=2200)
+            self._sync_tts_buttons(loading_override=False)
+            if provider == "gpt_sovits":
+                self.assets.trim_memory()
+
+                def _stop_bg():
+                    if self._gsv_launch_seq != my_seq:
+                        return
+                    stopped = self.tts.stop_local_gsv(include_external=True)
+                    if self._gsv_launch_seq != my_seq:
+                        return
+                    self._tts_bridge.notice.emit(
+                        "🔇 已关闭语音并释放本地模型内存与显存" if stopped else "🔇 真白已切回静音模式~"
+                    )
+
+                threading.Thread(target=_stop_bg, daemon=True, name="ManualStopGSV").start()
+            else:
+                self.show_bubble("🔇 真白已切回静音模式~", ms=2200)
 
     def bring_to_front(self):
         """当用户重复双击启动桌宠时，唤醒并置前当前已在运行的真白。"""
@@ -854,12 +992,39 @@ class PetApp:
 
     def _open_quick_menu(self, global_pos):
         self.behavior.notify_activity()
+        # 若浮盘当前已展开，或刚因右键外部自动收起（280ms 内），则本次右键仅用于关闭，不再重新弹出
+        if self.quick_menu.isVisible():
+            self.quick_menu.hide()
+            return
+        if (time.monotonic() - self.quick_menu.last_hidden_ts) < 0.28:
+            return
+        pending_todos = 0
+        try:
+            pending_todos = int(self.notes_service.counts_summary().get("pending", 0) or 0)
+        except Exception:
+            pending_todos = 0
+
+        timer_badge = ""
+        try:
+            timers = self.timer_service.list_timers()
+            if timers:
+                left = max(0, int(timers[0].get("left", 0) or 0))
+                if left >= 600:
+                    timer_badge = f"{(left + 59) // 60}m"
+                elif left > 0:
+                    timer_badge = f"{left // 60:02d}:{left % 60:02d}"
+        except Exception:
+            timer_badge = ""
+
         self.quick_menu.popup_at(
             global_pos,
             locked=bool(self.config.get("lock_position", False)),
             anchor_rect=self.window.character_global_rect(),
             tts_enabled=self.tts.enabled,
             tts_language=self.tts.language,
+            tts_loading=self.tts.is_local_gsv_starting(),
+            pending_todos=pending_todos,
+            timer_badge=timer_badge,
         )
 
     def start_region_screenshot(self):
@@ -965,6 +1130,8 @@ class PetApp:
 
     def _on_chat_submitted(self, user_msg: str):
         self.behavior.notify_activity()
+        if self.tts.enabled:
+            self.tts.touch_activity()
         self.history_popup.hide()
         self._tts_bubble_guard.stop()
         self._pending_tts_bubble = None
@@ -1181,12 +1348,16 @@ class PetApp:
         self._last_wall_ts = time.time()
         self._wake_timer.start()
         self.assets.preload_background()
-        if (
-            self.tts.enabled
-            and str(self.config.get("tts_provider", "gpt_sovits") or "gpt_sovits") == "gpt_sovits"
-            and bool(self.config.get("tts_gsv_auto_start", False))
-        ):
-            threading.Thread(target=self.tts.start_local_gsv, daemon=True, name="AutoStartGSV").start()
+        provider = str(self.config.get("tts_provider", "gpt_sovits") or "gpt_sovits").lower()
+        if provider == "gpt_sovits" and self.tts.enabled:
+            if bool(self.config.get("tts_gsv_auto_start", False)):
+                self.set_tts_enabled(True)
+            elif not self.tts.is_local_gsv_running():
+                # 默认仅在点击语音键时拉起本地模型：启动桌宠时若模型未在运行，自动将语音键归位为关闭状态
+                self.config.set("tts_enabled", False)
+                self.config.save()
+                self.tts.apply_config(self.config)
+                self._sync_tts_buttons(loading_override=False)
         if bool(self.config.get("startup_greeting", True)):
             pet_name = str(self.config.get("pet_name", "真白") or "真白")
             QTimer.singleShot(350, lambda: self._play_startup_greeting(pet_name))

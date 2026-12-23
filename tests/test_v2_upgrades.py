@@ -1923,27 +1923,32 @@ class TestV21SearchLinksParserAndSensing(unittest.TestCase):
                     "tts_enabled": True,
                     "tts_provider": "gpt_sovits",
                     "tts_gsv_root": str(fake_gsv),
-                    "tts_gsv_idle_unload_minutes": 10,
+                    "tts_gsv_idle_unload_minutes": 15,
+                    "tts_gsv_mem_guard_percent": 95,
                     "tts_gsv_on_demand_wake": True,
                     "tts_cache_enabled": False,
                 }
             )
             pl = _Player()
             svc = TTSService(config=cfg, cache_dir=Path(td) / "cache", player=pl)
+            svc._mem_reader = lambda: (70.0, 65.0, 4.5, 10.0)
             try:
                 self.assertTrue(svc.can_auto_wake_local_gsv())
-                # 空闲未到阈值不休眠；超过 10 分钟自动休眠并标记 was_hibernated
+                # 空闲未到阈值不关闭；超过 15 分钟自动关闭模型并同步把语音开关置为 False
                 svc._last_gsv_activity_ts = time.monotonic() - 120.0
                 with patch.object(svc.gsv_manager, "is_running", return_value=True), patch.object(
                     svc.gsv_manager, "stop", return_value=True
                 ) as mock_stop:
                     self.assertFalse(svc.check_idle_unload())
-                    svc._last_gsv_activity_ts = time.monotonic() - 620.0
+                    svc._last_gsv_activity_ts = time.monotonic() - 950.0
                     self.assertTrue(svc.check_idle_unload())
                     mock_stop.assert_called_once()
                     self.assertTrue(svc.gsv_manager.was_hibernated)
+                    self.assertFalse(svc.enabled)
 
-                # 休眠后再说话：自动触发 gsv_manager.start 唤醒并成功合成
+                # 若用户显式开启了按需唤醒且再次打开语音，离线说话会自动唤醒并成功合成
+                cfg.set("tts_enabled", True)
+                svc.apply_config(cfg)
                 woke_calls = []
                 def fake_start(**kw):
                     woke_calls.append(kw)
@@ -1958,18 +1963,267 @@ class TestV21SearchLinksParserAndSensing(unittest.TestCase):
                 self.assertFalse(svc.gsv_manager.was_hibernated)
                 self.assertGreater(len(pl.buf), 10000)
 
-                # 3) SettingsDialog 新增空闲休眠与按需唤醒配置读写校验
+                # 3) SettingsDialog 空闲关闭、内存守卫与按需重拉配置读写校验
                 dlg = SettingsDialog(config=cfg, asset_manager=am, initial_tab=3)
                 self.assertTrue(dlg.sw_gsv_on_demand.isChecked())
-                self.assertEqual(dlg.seg_gsv_idle_unload.value(), 10)
+                self.assertEqual(dlg.seg_gsv_idle_unload.value(), 15)
+                self.assertEqual(dlg.seg_gsv_mem_guard.value(), 95)
                 dlg.sw_gsv_on_demand.setChecked(False)
-                dlg.seg_gsv_idle_unload.setValue(15)
+                dlg.seg_gsv_idle_unload.setValue(30)
+                dlg.seg_gsv_mem_guard.setValue(92)
+                dlg.sync_tts_enabled(False)
+                self.assertFalse(dlg.sw_tts_enabled.isChecked())
                 out_c = dlg._collect_settings()
                 self.assertFalse(out_c["tts_gsv_on_demand_wake"])
-                self.assertEqual(out_c["tts_gsv_idle_unload_minutes"], 15)
+                self.assertEqual(out_c["tts_gsv_idle_unload_minutes"], 30)
+                self.assertEqual(out_c["tts_gsv_mem_guard_percent"], 92)
                 dlg.close()
             finally:
                 svc.shutdown()
+
+    def test_v29_single_weight_boot_and_memory_pressure_auto_off(self):
+        """验证单次直载权重不重复调用 set_*_weights、默认仅开语音键拉起，以及高物理/提交内存自动关闭模型与语音键。"""
+        import time
+        from pet.core.config import Config
+        from pet.core.event_bus import EVENT_TTS_STATE, bus
+        from pet.services.tts_service import (
+            GPTSoVITSManager,
+            TTSService,
+            _prepare_gsv_config_arg,
+            _tts_infer_matches_weights,
+        )
+        from pet.ui.chat_window import ChatWindow
+        from pet.ui.quick_menu import PetQuickMenu
+
+        with tempfile.TemporaryDirectory() as td:
+            fake_gsv = Path(td) / "gsv"
+            cfg_dir = fake_gsv / "GPT_SoVITS" / "configs"
+            cfg_dir.mkdir(parents=True)
+            (fake_gsv / "runtime").mkdir(parents=True)
+            (fake_gsv / "runtime" / "python.exe").write_bytes(b"")
+            (fake_gsv / "api_v2.py").write_text("", encoding="utf-8")
+            (cfg_dir / "tts_infer.yaml").write_text(
+                "custom:\n"
+                "  device: cuda\n"
+                "  is_half: true\n"
+                "  t2s_weights_path: GPT_weights_v5turbo/mashiro-e15.ckpt\n"
+                "  version: v5turbo\n"
+                "  vits_weights_path: SoVITS_weights_v5turbo/mashiro_e4_s3212_l32.pth\n",
+                encoding="utf-8",
+            )
+
+            # 1) 权重一致时直用 tts_infer.yaml 且不重复调 set_*_weights
+            self.assertTrue(
+                _tts_infer_matches_weights(
+                    fake_gsv,
+                    "GPT_weights_v5turbo/mashiro-e15.ckpt",
+                    "SoVITS_weights_v5turbo/mashiro_e4_s3212_l32.pth",
+                )
+            )
+            rel_arg, pre = _prepare_gsv_config_arg(
+                fake_gsv,
+                "GPT_weights_v5turbo/mashiro-e15.ckpt",
+                "SoVITS_weights_v5turbo/mashiro_e4_s3212_l32.pth",
+            )
+            self.assertEqual(rel_arg, "GPT_SoVITS/configs/tts_infer.yaml")
+            self.assertTrue(pre)
+
+            # 权重不同时生成运行时副本 _mashiro_runtime.yaml 实现单次加载
+            rel_arg2, pre2 = _prepare_gsv_config_arg(
+                fake_gsv,
+                "GPT_weights_v5turbo/other.ckpt",
+                "SoVITS_weights_v5turbo/other.pth",
+            )
+            self.assertEqual(rel_arg2, "GPT_SoVITS/configs/_mashiro_runtime.yaml")
+            self.assertTrue(pre2)
+            rt_text = (fake_gsv / rel_arg2).read_text(encoding="utf-8")
+            self.assertIn("GPT_weights_v5turbo/other.ckpt", rt_text)
+            self.assertIn("SoVITS_weights_v5turbo/other.pth", rt_text)
+
+            # 模拟冷启动：验证 Popen 走 -c 且 apply_weights 调用次数为 0
+            mgr = GPTSoVITSManager()
+
+            class _DummyProc:
+                def poll(self): return None
+                def terminate(self): pass
+                def wait(self, timeout=None): pass
+
+            port_states = iter([False, True])
+            with patch("pet.services.tts_service._is_port_open", side_effect=lambda *a, **kw: next(port_states, True)), patch(
+                "subprocess.Popen", return_value=_DummyProc()
+            ) as mock_popen, patch.object(mgr, "apply_weights") as mock_apply:
+                ok, msg = mgr.start(
+                    gsv_root=str(fake_gsv),
+                    url="http://127.0.0.1:9880",
+                    gpt_weights="GPT_weights_v5turbo/mashiro-e15.ckpt",
+                    sovits_weights="SoVITS_weights_v5turbo/mashiro_e4_s3212_l32.pth",
+                )
+            self.assertTrue(ok)
+            self.assertIn("直载目标权重", msg)
+            mock_popen.assert_called_once()
+            mock_apply.assert_not_called()
+
+            # 2) 默认关闭按需偷拉 + 高提交/物理内存持续 3 次自动关闭模型并同步关语音开关
+            cfg = Config(Path(td) / "cfg2.json")
+            self.assertFalse(cfg.get("tts_gsv_on_demand_wake"))
+            self.assertEqual(cfg.get("tts_gsv_idle_unload_minutes"), 30)
+            self.assertEqual(cfg.get("tts_gsv_mem_guard_percent"), 95)
+            cfg.update(
+                {
+                    "tts_enabled": True,
+                    "tts_provider": "gpt_sovits",
+                    "tts_gsv_root": str(fake_gsv),
+                    "tts_gsv_idle_unload_minutes": 0,
+                    "tts_gsv_mem_guard_percent": 95,
+                }
+            )
+            svc = TTSService(config=cfg, cache_dir=Path(td) / "cache2")
+            events = []
+            handler = lambda **kw: events.append(kw)
+            bus.on(EVENT_TTS_STATE, handler)
+            try:
+                self.assertFalse(svc.can_auto_wake_local_gsv())
+                now_ts = time.monotonic()
+                # 刚启动 10 秒内（120s 缓冲期）遇到 96% 不误杀
+                svc.gsv_manager._started_at = now_ts - 10.0
+                svc._mem_reader = lambda: (92.0, 96.0, 1.1, 1.5)
+                with patch.object(svc.gsv_manager, "is_running", return_value=True), patch.object(
+                    svc.gsv_manager, "stop", return_value=True
+                ) as mock_stop:
+                    self.assertFalse(svc.check_idle_unload(now_ts))
+                    self.assertFalse(svc.check_idle_unload(now_ts + 15.0))
+                    self.assertFalse(svc.check_idle_unload(now_ts + 30.0))
+                    mock_stop.assert_not_called()
+
+                    # 超过 120s 缓冲期后，连续 3 次 >= 95% 才触发自动关闭模型 + 关闭语音开关
+                    t_after = now_ts + 150.0
+                    self.assertFalse(svc.check_idle_unload(t_after))
+                    self.assertFalse(svc.check_idle_unload(t_after + 15.0))
+                    self.assertTrue(svc.check_idle_unload(t_after + 30.0))
+                    mock_stop.assert_called_once()
+                    self.assertFalse(svc.enabled)
+                    self.assertEqual(svc._last_auto_off_reason, "memory")
+
+                auto_off_evs = [e for e in events if e.get("phase") == "auto_off"]
+                self.assertEqual(len(auto_off_evs), 1)
+                self.assertEqual(auto_off_evs[0].get("emotion"), "memory")
+                self.assertIn("提交", auto_off_evs[0].get("text", ""))
+            finally:
+                bus.off(EVENT_TTS_STATE, handler)
+                svc.shutdown()
+
+            # 3) 对话窗与右键浮盘加载态（loading=True）按钮样式无异常
+            cw = ChatWindow()
+            cw.set_tts_state(True, False, True)
+            self.assertIn("拉起", cw.header.btn_tts.toolTip())
+            cw.close()
+
+            qm = PetQuickMenu()
+            qm.set_tts_state(True, "zh", True)
+            self.assertIn("启动中", qm.btn_tts.toolTip())
+
+            # 验证 B2-3 双轨星环浮盘的命中区分（内嵌输入条 vs 连续对话主瓣）与左右自动镜像
+            qm._dock_side = "left"
+            qm._rebuild_geometry()
+            rid_cb, _ = qm._hit_test(qm._layout_cache["chat_bar"].center())
+            self.assertEqual(rid_cb, "chat_bar")
+            rid_chat, _ = qm._hit_test(qm._layout_cache["chat"].center())
+            self.assertEqual(rid_chat, "chat")
+            left_campus_x = qm._layout_cache["campus"].x()
+
+            qm._dock_side = "right"
+            qm._rebuild_geometry()
+            right_campus_x = qm._layout_cache["campus"].x()
+            self.assertLess(right_campus_x, left_campus_x)  # 右侧停靠时卫星自动镜像至靠左贴近人物
+
+            fired_bar = []
+            qm.open_chat_bar.connect(lambda: fired_bar.append(1))
+            qm._dispatch_action("chat_bar")
+            self.assertEqual(len(fired_bar), 1)
+
+            # 验证星穹夜语采用温润浅底配色 + 右键点击浮盘本身可立即收起并记录隐藏时间戳
+            qm.set_theme("starlight")
+            self.assertFalse(qm._pal["is_dark"])
+            qm.show()
+            from PySide6.QtCore import QEvent, QPointF, Qt
+            from PySide6.QtGui import QMouseEvent
+            ev_r = QMouseEvent(
+                QEvent.Type.MouseButtonPress,
+                QPointF(20, 20),
+                QPointF(20, 20),
+                Qt.MouseButton.RightButton,
+                Qt.MouseButton.RightButton,
+                Qt.KeyboardModifier.NoModifier,
+            )
+            qm.mousePressEvent(ev_r)
+            self.assertFalse(qm.isVisible())
+            self.assertGreater(qm.last_hidden_ts, 0.0)
+            qm.close()
+
+            # 回归：多次调用 get_system_memory_usage() 后再调 monitor.system_status() 不得报 LP_MEMORYSTATUSEX TypeError
+            from pet.services.tts_service import get_system_memory_usage
+            from pet.skills.builtin.monitor import system_status
+
+            get_system_memory_usage()
+            get_system_memory_usage()
+            status_text = system_status({})
+            self.assertIn("内存已用", status_text)
+
+            # 回归：compact_pcm_pauses 必须保留句末轻声清辅音（~4% 振幅），不得切掉最后一个词的尾音
+            import array as _arr
+            import math as _math
+            from pet.services.tts_service import WinMMStreamPlayer, compact_pcm_pauses
+
+            sr_t = 32000
+            samples = _arr.array("h")
+            # 0.6s 正常大声语音（amp=6000） + 0.08s 极短停顿 + 0.06s 轻声尾辅音（amp=240） + 0.5s 尾静音
+            for i in range(int(sr_t * 0.6)):
+                samples.append(int(6000 * _math.sin(2 * _math.pi * 280 * i / sr_t)))
+            samples.extend([0] * int(sr_t * 0.08))
+            for i in range(int(sr_t * 0.06)):
+                samples.append(int(240 * _math.sin(2 * _math.pi * 1600 * i / sr_t)))
+            samples.extend([0] * int(sr_t * 0.50))
+            comp_bytes = compact_pcm_pauses(samples.tobytes(), sr_t)
+            comp_sec = len(comp_bytes) / 2 / sr_t
+            # 0.6 + 0.08 + 0.06 = 0.74s，加上保留尾音缓冲应 >= 0.88s（绝不会在 0.685s 把轻辅音切掉）
+            self.assertGreaterEqual(comp_sec, 0.88)
+
+            # 回归：GPTSoVITSManager.warmup 同语种只预热一次，stop 后清空记录
+            ref_wav = Path(td) / "ref.wav"
+            ref_wav.write_bytes(b"RIFF" + b"\x00" * 40)
+            warm_calls = []
+
+            class _WarmResp:
+                def read(self, n=-1):
+                    if not hasattr(self, "_done"):
+                        self._done = True
+                        return b"RIFF"
+                    return b""
+                def __enter__(self): return self
+                def __exit__(self, *a): return False
+
+            with patch("urllib.request.urlopen", side_effect=lambda req, timeout=45: (warm_calls.append(req.data), _WarmResp())[1]):
+                ok1, _ = mgr.warmup("http://127.0.0.1:9880", str(ref_wav), "hi", "ja", "en")
+                ok2, _ = mgr.warmup("http://127.0.0.1:9880", str(ref_wav), "hi", "ja", "en")
+            self.assertTrue(ok1 and ok2)
+            self.assertEqual(len(warm_calls), 1)
+            mgr.stop()
+            self.assertEqual(len(mgr._warmed_langs), 0)
+
+            # 回归：WinMMStreamPlayer 正常播完 close() 不强调 stop()/waveOutReset()，且 wait_drain 会送出静音尾垫
+            pl_w = WinMMStreamPlayer()
+            written = []
+            pl_w._hwo = type("_H", (), {"value": 1234})()
+            pl_w._wrote_audio = True
+            with patch.object(pl_w, "write", side_effect=lambda b: (written.append(len(b)), True)[1]), patch.object(
+                pl_w, "_reap_done_locked"
+            ), patch.object(pl_w, "stop") as mock_pl_stop:
+                pl_w.wait_drain(tail_pad_ms=360)
+                self.assertEqual(len(written), 1)
+                self.assertGreaterEqual(written[0], int(32000 * 0.35) * 2)
+                pl_w._hwo = None
+                pl_w.close()
+                mock_pl_stop.assert_not_called()
 
 
 if __name__ == "__main__":

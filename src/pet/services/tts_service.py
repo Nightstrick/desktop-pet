@@ -105,11 +105,19 @@ TTS_EMOTION_STYLES: list[tuple[str, str]] = [
 ]
 
 TTS_GSV_IDLE_OPTIONS: list[tuple[str, int]] = [
-    ("不休眠", 0),
-    ("5 分钟", 5),
-    ("10 分钟", 10),
-    ("15 分钟 (推荐)", 15),
-    ("30 分钟", 30),
+    ("不关闭", 0),
+    ("15 分钟", 15),
+    ("30 分钟 (推荐)", 30),
+    ("60 分钟", 60),
+    ("120 分钟", 120),
+]
+
+TTS_GSV_MEM_GUARD_OPTIONS: list[tuple[str, int]] = [
+    ("关闭", 0),
+    ("88%", 88),
+    ("92%", 92),
+    ("95% (推荐)", 95),
+    ("97%", 97),
 ]
 
 # 高稳定核心情绪 vs 强戏剧表现情绪（长段解释或工具回执应避开强戏剧参考音）
@@ -350,13 +358,14 @@ def split_sentences_for_tts(text: str, lang: str = "zh") -> list[str]:
             balanced.append(cur)
 
     # 合并极短片段，防止 GPT-SoVITS 收到 <6 字碎片触发前缀句号叹气或早停漏读
+    merge_slack = 36 if lg == "en" else 20
     merged: list[str] = []
     for seg in balanced:
         if not seg or not re.search(r"[\u4e00-\u9fff\u3040-\u30ffA-Za-z0-9]", seg):
             continue
         if merged and (len(seg) < min_len or len(merged[-1]) < min_len):
             joiner = " " if lg == "en" else ""
-            if len(merged[-1]) + len(seg) <= max_len + 12:
+            if len(merged[-1]) + len(seg) <= max_len + merge_slack:
                 merged[-1] = (merged[-1] + joiner + seg).strip()
                 continue
         merged.append(seg)
@@ -455,10 +464,10 @@ def trim_pcm_drones(
     pcm: bytes,
     sr: int,
     *,
-    trigger_sec: float = 0.78,
-    keep_sec: float = 0.26,
+    trigger_sec: float = 0.90,
+    keep_sec: float = 0.32,
 ) -> bytes:
-    """兜底拖音平滑压缩：若极端情况下仍残余 >=0.78s 的稳态长拖音，平滑交叉淡化收紧到 ~0.26s；正常语音零改动。"""
+    """兜底拖音平滑压缩：若极端情况下仍残余 >=0.90s 的稳态长拖音，平滑交叉淡化收紧到 ~0.32s；正常尾音与语音零改动。"""
     max_d, _, segs = detect_pcm_drone(pcm, sr, min_drone_sec=trigger_sec)
     if not segs or max_d < trigger_sec:
         return pcm
@@ -545,12 +554,12 @@ def compact_pcm_pauses(
     pcm: bytes,
     sr: int,
     *,
-    max_lead_ms: int = 45,
-    max_trail_ms: int = 85,
-    max_pause_ms: int = 280,
-    target_pause_ms: int = 170,
+    max_lead_ms: int = 55,
+    max_trail_ms: int = 220,
+    max_pause_ms: int = 320,
+    target_pause_ms: int = 180,
 ) -> bytes:
-    """无依赖纯 Python PCM 停顿压紧与首尾静音修剪（带平滑淡入淡出，消除 0.8s–1.8s 异常卡顿与爆音）。"""
+    """无依赖纯 Python PCM 停顿压紧与首尾静音修剪：使用超柔和尾音阈值保护末尾轻辅音与尾字，只压紧句中异常长卡顿。"""
     n_samples = len(pcm) // 2
     if n_samples < max(320, sr // 10) or sr <= 0:
         return pcm
@@ -581,17 +590,20 @@ def compact_pcm_pauses(
     if not active_sorted:
         return pcm
     ref_rms = active_sorted[int(len(active_sorted) * 0.75)]
-    thr = max(140.0, ref_rms * 0.065)
-    silent = [r < thr for r in rms_list]
+    # 首尾边界用更灵敏的低阈值（~-34dB），绝不误切句末轻声尾词或清辅音（如英语 /t/ /s/ /k/）
+    bound_thr = max(55.0, ref_rms * 0.020)
+    pause_thr = max(140.0, ref_rms * 0.065)
+    silent_bound = [r < bound_thr for r in rms_list]
+    silent = [r < pause_thr for r in rms_list]
 
     n_frames = len(silent)
-    first_active = next((i for i, s_flag in enumerate(silent) if not s_flag), 0)
-    last_active = next((i for i in range(n_frames - 1, -1, -1) if not silent[i]), n_frames - 1)
+    first_active = next((i for i, s_flag in enumerate(silent_bound) if not s_flag), 0)
+    last_active = next((i for i in range(n_frames - 1, -1, -1) if not silent_bound[i]), n_frames - 1)
     if last_active < first_active:
         return pcm
 
     lead_keep = max(1, max_lead_ms // frame_ms)
-    trail_keep = max(1, max_trail_ms // frame_ms)
+    trail_keep = max(2, max_trail_ms // frame_ms)
     start_f = max(0, first_active - lead_keep)
     end_f = min(n_frames - 1, last_active + trail_keep)
 
@@ -810,6 +822,10 @@ class WinMMStreamPlayer:
         self._hwo: Optional[ctypes.c_void_p] = None
         self._inflight: list[tuple[ctypes.Array, "_WAVEHDR"]] = []
         self._volume = 85
+        self._sample_rate = 32000
+        self._channels = 1
+        self._bits = 16
+        self._wrote_audio = False
 
     def set_volume(self, volume: int):
         self._volume = max(0, min(100, int(volume)))
@@ -830,7 +846,7 @@ class WinMMStreamPlayer:
     def open(self, sample_rate: int = 32000, channels: int = 1, bits_per_sample: int = 16) -> bool:
         if sys.platform != "win32":
             return False
-        self.close()
+        self.close(force_reset=True)
         sr = max(8000, int(sample_rate))
         ch = max(1, min(2, int(channels)))
         bits = 16 if bits_per_sample not in (8, 16) else int(bits_per_sample)
@@ -852,6 +868,10 @@ class WinMMStreamPlayer:
         with self._lock:
             self._hwo = hwo
             self._inflight = []
+            self._sample_rate = sr
+            self._channels = ch
+            self._bits = bits
+            self._wrote_audio = False
             self._apply_volume_locked(self._volume)
         return True
 
@@ -891,11 +911,21 @@ class WinMMStreamPlayer:
                 _winmm.waveOutUnprepareHeader(self._hwo, ctypes.byref(hdr), ctypes.sizeof(hdr))
                 return False
             self._inflight.append((raw_buf, hdr))
+            self._wrote_audio = True
             return True
 
-    def wait_drain(self, cancel_event: Optional[threading.Event] = None):
+    def wait_drain(self, cancel_event: Optional[threading.Event] = None, tail_pad_ms: int = 360):
+        """等待全部 PCM 播放完毕：额外送入 ~360ms 静音尾垫，确保声卡/蓝牙硬件 FIFO 把最后一个词完整播完不被截断。"""
         if sys.platform != "win32":
             return
+        if tail_pad_ms > 0 and (cancel_event is None or not cancel_event.is_set()):
+            with self._lock:
+                can_pad = self._wrote_audio and self._hwo is not None and bool(self._hwo.value)
+                sr, ch, bits = self._sample_rate, self._channels, self._bits
+            if can_pad:
+                frame_bytes = max(2, ch * (bits // 8))
+                pad_frames = max(1, int(sr * (tail_pad_ms / 1000.0)))
+                self.write(b"\x00" * (pad_frames * frame_bytes))
         while True:
             if cancel_event is not None and cancel_event.is_set():
                 self.stop()
@@ -922,11 +952,19 @@ class WinMMStreamPlayer:
                     except Exception:
                         pass
                 self._inflight.clear()
+            self._wrote_audio = False
 
-    def close(self):
+    def close(self, force_reset: bool = False):
+        """正常播完时不调用 waveOutReset（防止强清声卡尾缓冲吃掉最后一词），仅被打断或残留未播完缓冲时才 reset。"""
         if sys.platform != "win32":
             return
-        self.stop()
+        need_reset = bool(force_reset)
+        with self._lock:
+            self._reap_done_locked()
+            if self._inflight:
+                need_reset = True
+        if need_reset:
+            self.stop()
         with self._lock:
             if self._hwo is not None and self._hwo.value:
                 try:
@@ -934,6 +972,7 @@ class WinMMStreamPlayer:
                 except Exception:
                     pass
             self._hwo = None
+            self._wrote_audio = False
 
 
 # ---------------------------------------------------------------------------
@@ -1046,18 +1085,217 @@ def _find_local_gsv_pids(host: str, port: int, gsv_root: str = "") -> list[int]:
     return verified
 
 
+class _WinMemoryStatusEx(ctypes.Structure):
+    _fields_ = [
+        ("dwLength", ctypes.c_uint32),
+        ("dwMemoryLoad", ctypes.c_uint32),
+        ("ullTotalPhys", ctypes.c_uint64),
+        ("ullAvailPhys", ctypes.c_uint64),
+        ("ullTotalPageFile", ctypes.c_uint64),
+        ("ullAvailPageFile", ctypes.c_uint64),
+        ("ullTotalVirtual", ctypes.c_uint64),
+        ("ullAvailVirtual", ctypes.c_uint64),
+        ("ullAvailExtendedVirtual", ctypes.c_uint64),
+    ]
+
+
+class _WinPerformanceInfo(ctypes.Structure):
+    _fields_ = [
+        ("cb", ctypes.c_uint32),
+        ("CommitTotal", ctypes.c_size_t),
+        ("CommitLimit", ctypes.c_size_t),
+        ("CommitPeak", ctypes.c_size_t),
+        ("PhysicalTotal", ctypes.c_size_t),
+        ("PhysicalAvailable", ctypes.c_size_t),
+        ("SystemCache", ctypes.c_size_t),
+        ("KernelTotal", ctypes.c_size_t),
+        ("KernelPaged", ctypes.c_size_t),
+        ("KernelNonpaged", ctypes.c_size_t),
+        ("PageSize", ctypes.c_size_t),
+        ("HandleCount", ctypes.c_uint32),
+        ("ProcessCount", ctypes.c_uint32),
+        ("ThreadCount", ctypes.c_uint32),
+    ]
+
+
+_PRIVATE_K32 = None
+
+
+def get_system_memory_usage() -> tuple[float, float, float, float]:
+    """零依赖查询 Windows 物理内存与提交内存占用率，返回 (ram_pct, commit_pct, avail_ram_gb, avail_commit_gb)。"""
+    if sys.platform != "win32":
+        return 0.0, 0.0, 0.0, 0.0
+    global _PRIVATE_K32
+    try:
+        import ctypes.wintypes as wt
+
+        # 使用独立 WinDLL 实例 + c_void_p 参数签名，绝不污染全局 ctypes.windll.kernel32（避免与 monitor.py 冲突）
+        if _PRIVATE_K32 is None:
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.GlobalMemoryStatusEx.argtypes = [ctypes.c_void_p]
+            k32.GlobalMemoryStatusEx.restype = wt.BOOL
+            k32.K32GetPerformanceInfo.argtypes = [ctypes.c_void_p, wt.DWORD]
+            k32.K32GetPerformanceInfo.restype = wt.BOOL
+            _PRIVATE_K32 = k32
+        k32 = _PRIVATE_K32
+
+        ms = _WinMemoryStatusEx()
+        ms.dwLength = ctypes.sizeof(ms)
+        ram_pct = 0.0
+        avail_ram_gb = 0.0
+        if k32.GlobalMemoryStatusEx(ctypes.byref(ms)):
+            ram_pct = float(ms.dwMemoryLoad)
+            avail_ram_gb = ms.ullAvailPhys / (1024.0 ** 3)
+
+        pi = _WinPerformanceInfo()
+        pi.cb = ctypes.sizeof(pi)
+        commit_pct = 0.0
+        avail_commit_gb = 0.0
+        if k32.K32GetPerformanceInfo(ctypes.byref(pi), pi.cb) and pi.CommitLimit > 0:
+            commit_pct = (float(pi.CommitTotal) / float(pi.CommitLimit)) * 100.0
+            avail_commit_gb = max(0, int(pi.CommitLimit) - int(pi.CommitTotal)) * int(pi.PageSize) / (1024.0 ** 3)
+
+        return ram_pct, commit_pct, avail_ram_gb, avail_commit_gb
+    except Exception:
+        return 0.0, 0.0, 0.0, 0.0
+
+
+def _norm_weight_path(path_str: str) -> str:
+    s = str(path_str or "").strip().strip('"').strip("'").replace("\\", "/")
+    while s.startswith("./"):
+        s = s[2:]
+    return s.lower()
+
+
+def _parse_tts_infer_custom(yaml_path: Path) -> dict[str, str]:
+    """轻量读取 tts_infer.yaml 的 custom 段键值（无需第三方 PyYAML）。"""
+    out: dict[str, str] = {}
+    if not yaml_path.exists():
+        return out
+    try:
+        lines = yaml_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+    except OSError:
+        return out
+    in_custom = False
+    for raw in lines:
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if not raw[0].isspace():
+            if stripped == "custom:":
+                in_custom = True
+                continue
+            if in_custom:
+                break
+            continue
+        if in_custom and ":" in stripped:
+            k, _, v = stripped.partition(":")
+            v = v.split("#", 1)[0].strip().strip('"').strip("'")
+            out[k.strip()] = v
+    return out
+
+
+def _tts_infer_matches_weights(root_dir: Path, gpt_weights: str, sovits_weights: str) -> bool:
+    """判断 tts_infer.yaml 的 custom 段是否已直接指向目标 GPT / SoVITS 权重。"""
+    custom = _parse_tts_infer_custom(root_dir / "GPT_SoVITS" / "configs" / "tts_infer.yaml")
+    if not custom:
+        return False
+    want_gpt = _norm_weight_path(gpt_weights)
+    want_sv = _norm_weight_path(sovits_weights)
+    if want_gpt and _norm_weight_path(custom.get("t2s_weights_path", "")) != want_gpt:
+        return False
+    if want_sv and _norm_weight_path(custom.get("vits_weights_path", "")) != want_sv:
+        return False
+    return True
+
+
+def _prepare_gsv_config_arg(root_dir: Path, gpt_weights: str, sovits_weights: str) -> tuple[str, bool]:
+    """为 api_v2.py 准备直载目标权重的 -c 配置路径，避免启动后再调 set_*_weights 重复加载两遍模型。"""
+    default_rel = "GPT_SoVITS/configs/tts_infer.yaml"
+    yaml_path = root_dir / "GPT_SoVITS" / "configs" / "tts_infer.yaml"
+    if not yaml_path.exists():
+        return default_rel, False
+
+    if _tts_infer_matches_weights(root_dir, gpt_weights, sovits_weights):
+        return default_rel, True
+
+    # 若用户在设置里换了与 tts_infer.yaml 不同的权重，生成一份轻量运行时副本直载一次
+    try:
+        lines = yaml_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+        in_custom = False
+        has_custom = False
+        new_lines: list[str] = []
+        want_gpt = str(gpt_weights or "").strip().replace("\\", "/")
+        want_sv = str(sovits_weights or "").strip().replace("\\", "/")
+        for raw in lines:
+            stripped = raw.strip()
+            if stripped and not stripped.startswith("#") and not raw[0].isspace():
+                if stripped == "custom:":
+                    in_custom = True
+                    has_custom = True
+                elif in_custom:
+                    in_custom = False
+            if in_custom and raw and raw[0].isspace() and ":" in stripped:
+                indent = raw[: len(raw) - len(raw.lstrip())]
+                key = stripped.split(":", 1)[0].strip()
+                if key == "t2s_weights_path" and want_gpt:
+                    new_lines.append(f"{indent}t2s_weights_path: {want_gpt}")
+                    continue
+                if key == "vits_weights_path" and want_sv:
+                    new_lines.append(f"{indent}vits_weights_path: {want_sv}")
+                    continue
+            new_lines.append(raw)
+        if has_custom:
+            runtime_rel = "GPT_SoVITS/configs/_mashiro_runtime.yaml"
+            (root_dir / runtime_rel).write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+            return runtime_rel, True
+    except OSError:
+        pass
+    return default_rel, False
+
+
 class GPTSoVITSManager:
-    """负责探测、按需拉起、空闲自动休眠与优雅关闭本地 GPT-SoVITS api_v2 服务。"""
+    """负责探测、单次直载启动、空闲/高内存自动关闭与优雅终止本地 GPT-SoVITS api_v2 服务。"""
 
     def __init__(self):
         self._lock = threading.Lock()
         self._proc: Optional[subprocess.Popen] = None
         self._weights_applied_url: str = ""
         self._hibernated: bool = False
+        self._starting: bool = False
+        self._started_at: float = 0.0
+        self._warmed_langs: set[str] = set()
+        self._start_done_ev = threading.Event()
+        self._start_done_ev.set()
 
     @property
     def was_hibernated(self) -> bool:
         return self._hibernated
+
+    @property
+    def is_starting(self) -> bool:
+        with self._lock:
+            return self._starting
+
+    @property
+    def started_at(self) -> float:
+        with self._lock:
+            return self._started_at
+
+    def wait_until_ready(
+        self,
+        url: str,
+        timeout: float = 105.0,
+        cancel_ev: Optional[threading.Event] = None,
+    ) -> bool:
+        """若另一个线程正在拉起本地模型，平滑等待其就绪而非重复启动或直接失败。"""
+        deadline = time.perf_counter() + max(1.0, float(timeout))
+        while time.perf_counter() < deadline:
+            if cancel_ev is not None and cancel_ev.is_set():
+                return False
+            if self._start_done_ev.wait(timeout=0.35):
+                return self.is_running(url)
+        return self.is_running(url)
 
     def is_running(self, url: str) -> bool:
         host, port = _parse_host_port(url)
@@ -1094,27 +1332,49 @@ class GPTSoVITSManager:
         url: str,
         gpt_weights: str = "",
         sovits_weights: str = "",
-        timeout: float = 75.0,
+        timeout: float = 105.0,
         cancel_ev: Optional[threading.Event] = None,
+        force_apply_weights: bool = False,
     ) -> tuple[bool, str]:
         host, port = _parse_host_port(url)
+        root_dir = Path(str(gsv_root or "").strip())
+        sig = f"{url.rstrip('/')}|{_norm_weight_path(gpt_weights)}|{_norm_weight_path(sovits_weights)}"
+
+        # 若已有其他线程正在启动，直接复用到同一启动过程
+        with self._lock:
+            already_starting = self._starting
+        if already_starting:
+            ready = self.wait_until_ready(url, timeout=timeout, cancel_ev=cancel_ev)
+            if ready:
+                return True, f"本地 GPT-SoVITS 已在 {host}:{port} 就绪"
+            return False, "等待正在启动的本地语音服务未完成"
+
         if _is_port_open(host, port, timeout=0.5):
             self._hibernated = False
-            # 服务已在跑：按需切一次目标权重（如 v5turbo）
-            sig = f"{url.rstrip('/')}|{gpt_weights}|{sovits_weights}"
-            if (gpt_weights or sovits_weights) and self._weights_applied_url != sig:
+            with self._lock:
+                if self._started_at <= 0.0:
+                    self._started_at = time.monotonic()
+            # 服务已在跑：仅当确实需要切换不同权重（或显式强制应用）时才调 set_*_weights，避免重复加载
+            if not force_apply_weights:
+                if self._weights_applied_url == sig:
+                    return True, f"本地 GPT-SoVITS 已在 {host}:{port} 运行中"
+                if not self._weights_applied_url and _tts_infer_matches_weights(root_dir, gpt_weights, sovits_weights):
+                    self._weights_applied_url = sig
+                    return True, f"本地 GPT-SoVITS 已在 {host}:{port} 运行中（权重与配置一致）"
+            if gpt_weights or sovits_weights:
                 ok, msg = self.apply_weights(url, gpt_weights, sovits_weights)
-                if not ok:
-                    return True, f"本地服务已在线（{msg}）"
-                return True, f"本地服务已在线，{msg}"
+                if ok:
+                    self._weights_applied_url = sig
+                    return True, f"本地服务已在线，{msg}"
+                return True, f"本地服务已在线（{msg}）"
             return True, f"本地 GPT-SoVITS 已在 {host}:{port} 运行中"
 
-        root_dir = Path(str(gsv_root or "").strip())
         py_exe = root_dir / "runtime" / "python.exe"
         api_py = root_dir / "api_v2.py"
         if not py_exe.exists() or not api_py.exists():
             return False, f"未在指定目录找到 runtime/python.exe 或 api_v2.py：{root_dir}"
 
+        cfg_arg, preconfigured = _prepare_gsv_config_arg(root_dir, gpt_weights, sovits_weights)
         env = dict(os.environ)
         cache_root = root_dir.parent / "_cache"
         if cache_root.exists():
@@ -1124,9 +1384,9 @@ class GPTSoVITSManager:
 
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
         with self._lock:
-            if self._proc is not None and self._proc.poll() is None:
-                pass
-            else:
+            self._starting = True
+            self._start_done_ev.clear()
+            if self._proc is None or self._proc.poll() is not None:
                 try:
                     self._proc = subprocess.Popen(
                         [
@@ -1137,7 +1397,7 @@ class GPTSoVITSManager:
                             "-p",
                             str(port),
                             "-c",
-                            "GPT_SoVITS/configs/tts_infer.yaml",
+                            cfg_arg,
                         ],
                         cwd=str(root_dir),
                         env=env,
@@ -1146,28 +1406,100 @@ class GPTSoVITSManager:
                         creationflags=creationflags,
                     )
                 except Exception as exc:
+                    self._starting = False
+                    self._start_done_ev.set()
                     return False, f"启动 api_v2.py 失败：{exc}"
 
-        t0 = time.perf_counter()
-        while time.perf_counter() - t0 < timeout:
-            if cancel_ev is not None and cancel_ev.is_set():
-                return False, "启动等待已被打断"
+        try:
+            t0 = time.perf_counter()
+            while time.perf_counter() - t0 < timeout:
+                if cancel_ev is not None and cancel_ev.is_set():
+                    # 用户在启动途中关闭语音键：立刻终止正在启动的子进程，防止残留 7GB 进程
+                    self.stop(url=url, gsv_root=gsv_root, include_external=False)
+                    return False, "启动已取消"
+                with self._lock:
+                    if self._proc is not None and self._proc.poll() is not None:
+                        rc = self._proc.returncode
+                        self._proc = None
+                        return False, f"api_v2.py 异常退出（退出码 {rc}）"
+                if _is_port_open(host, port, timeout=0.5):
+                    elapsed = time.perf_counter() - t0
+                    self._hibernated = False
+                    with self._lock:
+                        self._started_at = time.monotonic()
+                    if preconfigured and not force_apply_weights:
+                        self._weights_applied_url = sig
+                        return True, f"本地服务启动成功（{elapsed:.1f}s，已直载目标权重）"
+                    if gpt_weights or sovits_weights:
+                        ok_w, msg_w = self.apply_weights(url, gpt_weights, sovits_weights)
+                        if ok_w:
+                            self._weights_applied_url = sig
+                            return True, f"本地服务启动成功（{elapsed:.1f}s），{msg_w}"
+                        return True, f"本地服务已启动（{elapsed:.1f}s），但{msg_w}"
+                    return True, f"本地 GPT-SoVITS 启动成功（{elapsed:.1f}s）"
+                time.sleep(0.35)
+            return False, f"等待本地 GPT-SoVITS 端口 {port} 超时（>{timeout:.0f}s）"
+        finally:
             with self._lock:
-                if self._proc is not None and self._proc.poll() is not None:
-                    rc = self._proc.returncode
-                    self._proc = None
-                    return False, f"api_v2.py 异常退出（退出码 {rc}）"
-            if _is_port_open(host, port, timeout=0.5):
-                elapsed = time.perf_counter() - t0
-                self._hibernated = False
-                if gpt_weights or sovits_weights:
-                    ok_w, msg_w = self.apply_weights(url, gpt_weights, sovits_weights)
-                    if ok_w:
-                        return True, f"本地服务启动成功（{elapsed:.1f}s），{msg_w}"
-                    return True, f"本地服务已启动（{elapsed:.1f}s），但{msg_w}"
-                return True, f"本地 GPT-SoVITS 启动成功（{elapsed:.1f}s）"
-            time.sleep(0.35)
-        return False, f"等待本地 GPT-SoVITS 端口 {port} 超时（>{timeout:.0f}s）"
+                self._starting = False
+                self._start_done_ev.set()
+
+    def warmup(
+        self,
+        url: str,
+        ref_audio: str,
+        ref_text: str,
+        ref_lang: str,
+        target_lang: str = "zh",
+        cancel_ev: Optional[threading.Event] = None,
+    ) -> tuple[bool, float]:
+        """发送一条极短静默合成请求，提前触发 t2s_accel CUDA Graph 捕获、参考音缓存与目标语种 G2P 加载。"""
+        lg = normalize_tts_language(target_lang)
+        if not ref_audio or not Path(ref_audio).exists():
+            return False, 0.0
+        if lg in self._warmed_langs:
+            return True, 0.0
+        if cancel_ev is not None and cancel_ev.is_set():
+            return False, 0.0
+        sample = {"en": "Okay.", "ja": "はい。", "zh": "好。"}.get(lg, "好。")
+        payload = {
+            "text": sample,
+            "text_lang": lg,
+            "ref_audio_path": ref_audio,
+            "prompt_text": ref_text,
+            "prompt_lang": ref_lang or "ja",
+            "text_split_method": "cut0",
+            "batch_size": 1,
+            "media_type": "wav",
+            "streaming_mode": 0,
+            "speed_factor": 1.0,
+            "top_k": 15,
+            "top_p": 1.0,
+            "temperature": 0.95,
+            "repetition_penalty": 1.45,
+            "fragment_interval": 0.12,
+            "parallel_infer": True,
+            "use_cuda_graph": True,
+        }
+        t0 = time.perf_counter()
+        try:
+            req = urllib.request.Request(
+                f"{url.rstrip('/')}/tts",
+                data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=45) as resp:
+                while cancel_ev is None or not cancel_ev.is_set():
+                    if not resp.read(16384):
+                        break
+            if cancel_ev is not None and cancel_ev.is_set():
+                return False, time.perf_counter() - t0
+            self._warmed_langs.add(lg)
+            return True, time.perf_counter() - t0
+        except Exception as exc:
+            log_swallowed("tts.gsv_warmup", exc)
+            return False, time.perf_counter() - t0
 
     def stop(self, *, url: str = "", gsv_root: str = "", include_external: bool = False) -> bool:
         stopped_any = False
@@ -1175,6 +1507,8 @@ class GPTSoVITSManager:
             proc = self._proc
             self._proc = None
             self._weights_applied_url = ""
+            self._started_at = 0.0
+            self._warmed_langs.clear()
         if proc is not None and proc.poll() is None:
             stopped_any = True
             try:
@@ -1266,6 +1600,9 @@ class TTSService:
         self._shutdown_flag = False
         self._last_gsv_activity_ts: float = time.monotonic()
         self._last_idle_check_ts: float = 0.0
+        self._high_mem_streak: int = 0
+        self._last_auto_off_reason: str = ""
+        self._mem_reader: Callable[[], tuple[float, float, float, float]] = get_system_memory_usage
         self._worker = threading.Thread(target=self._worker_loop, daemon=True, name="MashiroTTSWorker")
         self._worker.start()
 
@@ -1300,6 +1637,7 @@ class TTSService:
             "tts_gsv_auto_start",
             "tts_gsv_on_demand_wake",
             "tts_gsv_idle_unload_minutes",
+            "tts_gsv_mem_guard_percent",
             "tts_gsv_ref_audio",
             "tts_gsv_ref_text",
             "tts_gsv_ref_lang",
@@ -1454,16 +1792,53 @@ class TTSService:
         self.player.close()
         self.gsv_manager.stop()
 
-    def start_local_gsv(self, cancel_ev: Optional[threading.Event] = None) -> tuple[bool, str]:
+    def warmup_local_gsv(
+        self,
+        target_lang: str = "",
+        cancel_ev: Optional[threading.Event] = None,
+    ) -> tuple[bool, float]:
+        """对已在线的本地 GPT-SoVITS 执行一次静默 GPU/G2P 预热，消除首次提问文字出完后的卡顿。"""
+        cfg = dict(self._cfg)
+        if str(cfg.get("tts_provider") or "gpt_sovits").strip().lower() != "gpt_sovits":
+            return False, 0.0
+        url = str(cfg.get("tts_gsv_url") or "http://127.0.0.1:9880").rstrip("/")
+        if not self.gsv_manager.is_running(url):
+            return False, 0.0
+        ref_audio, ref_text, ref_lang = self._resolve_gsv_ref("neutral", cfg)
+        lg = normalize_tts_language(target_lang or str(cfg.get("tts_language") or "zh"))
+        ok, dt = self.gsv_manager.warmup(
+            url=url,
+            ref_audio=ref_audio,
+            ref_text=ref_text,
+            ref_lang=ref_lang,
+            target_lang=lg,
+            cancel_ev=cancel_ev,
+        )
+        if ok:
+            self._last_gsv_activity_ts = time.monotonic()
+        return ok, dt
+
+    def start_local_gsv(
+        self,
+        cancel_ev: Optional[threading.Event] = None,
+        force_apply_weights: bool = False,
+    ) -> tuple[bool, str]:
         ok, msg = self.gsv_manager.start(
             gsv_root=str(self._cfg.get("tts_gsv_root") or ""),
             url=str(self._cfg.get("tts_gsv_url") or "http://127.0.0.1:9880"),
             gpt_weights=str(self._cfg.get("tts_gsv_gpt_weights") or ""),
             sovits_weights=str(self._cfg.get("tts_gsv_sovits_weights") or ""),
             cancel_ev=cancel_ev,
+            force_apply_weights=force_apply_weights,
         )
         if ok:
+            # 启动成功后顺手完成一次静默 CUDA Graph + 目标语种 G2P 预热，避免首次提问再卡 5–10 秒
+            if cancel_ev is None or not cancel_ev.is_set():
+                w_ok, w_dt = self.warmup_local_gsv(cancel_ev=cancel_ev)
+                if w_ok and w_dt > 0.05:
+                    msg = f"{msg} · 预热完成({w_dt:.1f}s)"
             self._last_gsv_activity_ts = time.monotonic()
+            self._high_mem_streak = 0
         return ok, msg
 
     def stop_local_gsv(self, include_external: bool = True) -> bool:
@@ -1473,38 +1848,80 @@ class TTSService:
             gsv_root=str(self._cfg.get("tts_gsv_root") or ""),
             include_external=include_external,
         )
+        self._high_mem_streak = 0
         if stopped:
             self.gsv_manager._hibernated = True
         return stopped
 
+    def touch_activity(self):
+        """刷新语音活跃时间，防止用户正在打字/思考时被误判为空闲超时。"""
+        self._last_gsv_activity_ts = time.monotonic()
+
     def is_local_gsv_running(self) -> bool:
         return self.gsv_manager.is_running(str(self._cfg.get("tts_gsv_url") or "http://127.0.0.1:9880"))
 
+    def is_local_gsv_starting(self) -> bool:
+        return self.gsv_manager.is_starting
+
     def can_auto_wake_local_gsv(self, cfg: dict | None = None) -> bool:
-        """判断是否具备按需自动唤醒本地 GPT-SoVITS 的条件（目录有效且开启按需唤醒或刚休眠）。"""
+        """判断是否允许在模型离线时自动按需拉起（默认关闭，严格仅在打开语音键时拉起）。"""
         c = cfg if cfg is not None else self._cfg
         if str(c.get("tts_provider") or "gpt_sovits").strip().lower() != "gpt_sovits":
             return False
-        on_demand = True if c.get("tts_gsv_on_demand_wake") is None else bool(c.get("tts_gsv_on_demand_wake"))
-        if not on_demand and not self.gsv_manager.was_hibernated:
+        on_demand = bool(c.get("tts_gsv_on_demand_wake", False))
+        if not on_demand:
             return False
         root = Path(str(c.get("tts_gsv_root") or "").strip())
         return bool(str(c.get("tts_gsv_root") or "").strip()) and (root / "runtime" / "python.exe").exists() and (root / "api_v2.py").exists()
 
     def check_idle_unload(self, now: float | None = None) -> bool:
-        """若本地 GPT-SoVITS 连续空闲超过设定分钟数，自动休眠关闭以释放 ~8-10GB 提交内存与显存。"""
+        """巡检本地 GPT-SoVITS：长时间闲置 或 系统物理/提交内存持续过高时，自动停止模型并同步关闭语音开关。"""
         cfg = dict(self._cfg)
         if str(cfg.get("tts_provider") or "gpt_sovits").strip().lower() != "gpt_sovits":
+            self._high_mem_streak = 0
             return False
-        idle_mins = int(cfg.get("tts_gsv_idle_unload_minutes") if cfg.get("tts_gsv_idle_unload_minutes") is not None else 15)
-        if idle_mins <= 0 or self._speaking or not self._queue.empty():
-            return False
-        cur = time.monotonic() if now is None else float(now)
-        if (cur - self._last_gsv_activity_ts) < idle_mins * 60.0:
+        if self._speaking or not self._queue.empty() or self.gsv_manager.is_starting:
             return False
         url = str(cfg.get("tts_gsv_url") or "http://127.0.0.1:9880")
         if not self.gsv_manager.is_managed_alive() and not self.gsv_manager.is_running(url):
+            self._high_mem_streak = 0
             return False
+
+        cur = time.monotonic() if now is None else float(now)
+        idle_mins = int(cfg.get("tts_gsv_idle_unload_minutes") if cfg.get("tts_gsv_idle_unload_minutes") is not None else 30)
+        mem_limit = int(cfg.get("tts_gsv_mem_guard_percent") if cfg.get("tts_gsv_mem_guard_percent") is not None else 95)
+
+        reason = ""
+        notice = ""
+
+        # 触发条件 1：长时间未使用
+        if idle_mins > 0 and (cur - self._last_gsv_activity_ts) >= idle_mins * 60.0:
+            reason = "idle"
+            notice = f"💤 语音已空闲超过 {idle_mins} 分钟，已自动关闭语音开关并释放本地模型内存与显存"
+
+        # 触发条件 2：系统物理内存或提交内存持续过高（含启动 120s 缓冲期 + 连续 3 次确认防误杀）
+        if not reason and mem_limit > 0:
+            ram_pct, commit_pct, _, _ = self._mem_reader()
+            high_now = (ram_pct >= float(mem_limit)) or (commit_pct >= float(mem_limit))
+            emergency = (ram_pct >= 98.0) or (commit_pct >= 98.0)
+            started_at = self.gsv_manager.started_at
+            in_grace = started_at > 0.0 and (cur - started_at) < 120.0
+            if high_now and (not in_grace or emergency):
+                self._high_mem_streak += 1
+            else:
+                self._high_mem_streak = 0
+
+            need_streak = 2 if emergency else 3
+            if self._high_mem_streak >= need_streak:
+                reason = "memory"
+                notice = (
+                    f"🛡️ 检测到系统内存/提交内存占用过高（物理 {ram_pct:.0f}% · 提交 {commit_pct:.0f}%），"
+                    f"已自动关闭语音开关并释放本地模型"
+                )
+
+        if not reason:
+            return False
+
         stopped = self.gsv_manager.stop(
             url=url,
             gsv_root=str(cfg.get("tts_gsv_root") or ""),
@@ -1512,8 +1929,12 @@ class TTSService:
         )
         if stopped:
             self.gsv_manager._hibernated = True
-            log.info("本地 GPT-SoVITS 空闲超过 %d 分钟，已自动休眠释放提交内存与显存（下次说话自动按需唤醒）", idle_mins)
-            self._emit_state(False, "", "", phase="hibernated", req_id=0, completed=False)
+            self._enabled = False
+            self._cfg["tts_enabled"] = False
+            self._high_mem_streak = 0
+            self._last_auto_off_reason = reason
+            log.info("本地 GPT-SoVITS 触发自动关闭(%s)：%s", reason, notice)
+            self._emit_state(False, reason, notice, phase="auto_off", req_id=0, completed=False)
         return stopped
 
     def test_connection(self, override_cfg: dict | None = None) -> tuple[bool, str]:
@@ -1934,11 +2355,16 @@ class TTSService:
         mode = int(cfg.get("tts_gsv_streaming_mode") if cfg.get("tts_gsv_streaming_mode") is not None else 1)
         speed = max(0.6, min(1.6, float(cfg.get("tts_speed") or 1.0)))
 
-        # 若此前因空闲自动休眠且当前端口离线，按需静默唤醒本地服务
+        # 若用户刚点开语音键、模型仍在启动收尾，平滑等待其就绪；仅显式开启按需唤醒时才在离线时主动拉起
         woke_attempted = False
-        if self.gsv_manager.was_hibernated and not self.gsv_manager.is_running(url) and self.can_auto_wake_local_gsv(cfg):
+        if self.gsv_manager.is_starting and not self.gsv_manager.is_running(url):
             woke_attempted = True
-            log.info("本地 GPT-SoVITS 处于休眠状态，正在按需自动唤醒…")
+            if not self.gsv_manager.wait_until_ready(url, cancel_ev=cancel_ev) or cancel_ev.is_set():
+                return
+            self._last_gsv_activity_ts = time.monotonic()
+        elif not self.gsv_manager.is_running(url) and self.can_auto_wake_local_gsv(cfg):
+            woke_attempted = True
+            log.info("本地 GPT-SoVITS 当前离线且开启了按需唤醒，正在后台拉起…")
             ok_wake, msg_wake = self.gsv_manager.start(
                 gsv_root=str(cfg.get("tts_gsv_root") or ""),
                 url=url,

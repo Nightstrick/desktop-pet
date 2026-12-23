@@ -104,6 +104,7 @@ class _ChatBannerHeader(QWidget):
         self._pinned = True
         self._tts_enabled = False
         self._tts_speaking = False
+        self._tts_loading = False
         self._drag_offset: Optional[QPoint] = None
         self._banner_pm: Optional[QPixmap] = None
         self._load_banner()
@@ -197,9 +198,10 @@ class _ChatBannerHeader(QWidget):
         self._pinned = bool(pinned)
         self._style_buttons()
 
-    def set_tts_state(self, enabled: bool, speaking: bool = False):
+    def set_tts_state(self, enabled: bool, speaking: bool = False, loading: bool = False):
         self._tts_enabled = bool(enabled)
         self._tts_speaking = bool(speaking)
+        self._tts_loading = bool(loading)
         self._style_buttons()
 
     def apply_theme(self, theme_name: str):
@@ -210,21 +212,26 @@ class _ChatBannerHeader(QWidget):
         self.update()
 
     def _style_buttons(self):
-        if self._tts_speaking:
+        if self._tts_loading:
+            tts_bg = "rgba(245, 178, 70, 128)"
+            tts_color = "#FFF8E1"
+            tts_ic = "volume"
+            self.btn_tts.setToolTip("正在拉起本地真白语音模型…（点击取消并关闭）")
+        elif self._tts_speaking:
             tts_bg = "rgba(255, 224, 150, 92)"
             tts_color = "#FFE4B5"
             tts_ic = "volume"
-            self.btn_tts.setToolTip("真白正在朗读中，点击停止/关闭语音")
+            self.btn_tts.setToolTip("真白正在朗读中（点击打断当前播报）")
         elif self._tts_enabled:
             tts_bg = "rgba(255, 255, 255, 58)"
             tts_color = "#FFE4B5"
             tts_ic = "volume"
-            self.btn_tts.setToolTip("真白语音播报已开启（点击关闭）")
+            self.btn_tts.setToolTip("真白语音已开启（点击关闭并释放本地模型内存）")
         else:
             tts_bg = "rgba(255, 255, 255, 24)"
             tts_color = "#D5D0E0"
             tts_ic = "volume_off"
-            self.btn_tts.setToolTip("开启真白语音播报")
+            self.btn_tts.setToolTip("点击开启语音并拉起本地模型")
         self.btn_tts.setIcon(make_icon(tts_ic, tts_color, 14))
         self.btn_tts.setStyleSheet(
             f"QPushButton {{ background: {tts_bg}; border: none; border-radius: 7px; }}"
@@ -625,8 +632,8 @@ class ChatWindow(QWidget):
         self.header.set_pet_name(self._pet_name)
         self.editor.setPlaceholderText(f"和{self._pet_name}继续聊聊…（Enter 发送，Shift+Enter 换行）")
 
-    def set_tts_state(self, enabled: bool, speaking: bool = False):
-        self.header.set_tts_state(enabled, speaking)
+    def set_tts_state(self, enabled: bool, speaking: bool = False, loading: bool = False):
+        self.header.set_tts_state(enabled, speaking, loading)
 
     def set_ai_status(self, state: str, label: str = ""):
         if state == "thinking":
