@@ -19,7 +19,13 @@ from PySide6.QtWidgets import (
 from pet.services.timer_service import TimerService
 from pet.ui.icons import make_icon
 from pet.ui.quick_menu import compute_non_overlapping_menu_pos
-from pet.ui.theme import SegmentedControl, get_theme
+from pet.ui.theme import (
+    SegmentedControl,
+    get_theme,
+    make_ui_font,
+    normalize_ui_font_key,
+    normalize_ui_font_scale,
+)
 
 
 def _fmt_clock(seconds: int) -> str:
@@ -42,10 +48,17 @@ class _RingProgressDial(QWidget):
         self._time_text = "25:00"
         self._sub_text = "准备开始"
         self._theme = get_theme("snow_blue")
+        self._font_key = "noto_sans"
+        self._scale_key = "normal"
         self.setFixedSize(size, size)
 
     def set_theme(self, theme: dict):
         self._theme = theme
+        self.update()
+
+    def set_typography(self, font_key: str = "noto_sans", scale_key: str = "normal"):
+        self._font_key = normalize_ui_font_key(font_key)
+        self._scale_key = normalize_ui_font_scale(scale_key)
         self.update()
 
     def set_state(self, progress: float, time_text: str = "", sub_text: str = ""):
@@ -94,7 +107,7 @@ class _RingProgressDial(QWidget):
                 self._time_text,
             )
             p.setPen(QColor(t["text_muted"]))
-            p.setFont(QFont("Microsoft YaHei", 8.8))
+            p.setFont(make_ui_font(9.4, bold=False, ls=0.35, font_key=self._font_key, scale_key=self._scale_key))
             p.drawText(
                 QRectF(14, self.height() * 0.59, self.width() - 28, 22),
                 Qt.AlignmentFlag.AlignCenter,
@@ -110,6 +123,8 @@ class TimerWindow(QWidget):
         self.timers = timer_service
         self._theme_name = "snow_blue"
         self._theme = get_theme("snow_blue")
+        self._font_key = "noto_sans"
+        self._scale_key = "normal"
         self._always_on_top = True
         self._mode = "countdown"  # countdown / stopwatch
         self._mini_mode = False
@@ -217,7 +232,7 @@ class TimerWindow(QWidget):
         self.btn_primary = QPushButton(" 开始专注", self.full_card)
         self.btn_primary.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_primary.setFixedHeight(34)
-        self.btn_primary.setFont(QFont("Microsoft YaHei", 9.8, QFont.Weight.Bold))
+        self.btn_primary.setFont(make_ui_font(10.2, bold=True, ls=0.45))
         self.btn_primary.clicked.connect(self._on_primary_clicked)
 
         self.btn_plus5 = QPushButton("+5分", self.full_card)
@@ -345,11 +360,20 @@ class TimerWindow(QWidget):
             self._poll_timer.stop()
         super().hideEvent(event)
 
+    def set_typography(self, font_key: str = "noto_sans", scale_key: str = "normal"):
+        self._font_key = normalize_ui_font_key(font_key)
+        self._scale_key = normalize_ui_font_scale(scale_key)
+        fk, sk = self._font_key, self._scale_key
+        self.dial.set_typography(fk, sk)
+        self.btn_primary.setFont(make_ui_font(10.2, bold=True, ls=0.45, font_key=fk, scale_key=sk))
+        self.seg_mode.apply_theme(self._theme, font_key=fk, scale_key=sk)
+        self.update()
+
     def set_theme(self, theme_name: str):
         self._theme_name = str(theme_name or "snow_blue")
         self._theme = get_theme(self._theme_name)
         t = self._theme
-        self.seg_mode.apply_theme(t)
+        self.seg_mode.apply_theme(t, font_key=self._font_key, scale_key=self._scale_key)
         self.dial.set_theme(t)
         self.mini_ring.set_theme(t)
         self._style_controls()

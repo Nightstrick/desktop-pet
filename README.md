@@ -27,18 +27,18 @@
 - **多模型支持与离线兜底**：支持在线 OpenAI 兼容 API（DeepSeek、通义千问、硅基流动、Kimi、智谱、OpenAI 等）、本地 Ollama 以及纯离线 L0 规则引擎；平衡正反例 Prompt + 五层容错白名单 JSON 解析器减少闲聊误调工具，并输出 `[emo:...]` 语义情绪标签。
 - **11 组模块共 26 项内置技能**：
   - **文件与跳转**：`search_files`（BFS 广度优先同时搜文件夹与文件，气泡/对话窗中**点击路径直达 Windows 资源管理器**）、`open_path`、`read_file_preview`。
-  - **校园网与网络**：`connect_campus_wifi`（SNNU 校园网离线一键认证 + 电脑合盖睡眠唤醒后自动重连）、`open_url`（支持自定义浏览器与默认搜索引擎）。
+  - **校园网与网络**：`connect_campus_wifi`（SNNU 校园网离线一键认证 + Win32 电源恢复/开盖/解锁与 Qt NLM 网络事件协同监听 + DHCP 多阶段静默重试无感重连）、`open_url`（支持自定义浏览器与默认搜索引擎）。
   - **效率工具**：`add_note` / `list_notes` / `complete_note` / `delete_note`（支持自然语言时间与单次/每天/工作日/每周/每月/自定义间隔提醒）、`set_timer` / `manage_timers`（多并发番茄钟/倒计时）、`take_screenshot`（全屏或区域框选截图 + 桌面贴图）、`calculate`、`get_weather`、`read_clipboard` / `write_clipboard`。
   - **系统与窗口**：`get_time`、`open_app`、`list_windows`、`focus_window`、`show_desktop`、`system_status`、`media_control`。
   - **高危操作二次确认**：`lock_screen`、`system_power`、`run_command` 必须经过确认弹窗才会执行。
 
-### 4. 精致桌面 UI 套件（4 套主题热切换）
-- **4 套主题**：素瓷浅色 / 曜石深色 / 和纸樱霞 / 星穹夜语，所有窗口与控件即时热切换且隔绝系统深色模式串色。
+### 4. 精致桌面 UI 套件（4 套主题 + 全局字体/字号热切换）
+- **4 套主题 & 全局字体字号引擎**：素瓷浅色 / 曜石深色 / 和纸樱霞 / 星穹夜语，支持 **思源黑体 / MiSans / 思源宋体 / 微软雅黑** 4 档字体与 **紧凑 / 标准 / 舒适大字** 3 档字号实时联动，跨所有窗口即时生效且隔绝系统深色模式串色。
 - **完整交互界面**：
-  - **双轨星环右键浮盘**（`PetQuickMenu`）：无图标纯排版新月 4 主瓣（内置实时待办数与倒计时徽标）+ 内轨 3 颗双行卫星胶囊（`校园网 SNNU` / `电脑状态 SYSTEM` / `显示桌面 WIN+D`）+ 底部双拼三态语音与系统底座，严格贴身零遮挡且支持左右屏幕自动镜像与右键秒关；
-  - **连续对话窗口**（`ChatWindow`）与 **悬浮输入胶囊**（`ChatInputBar`）：双形态一键互切，支持多轮双语展示与自动跟随最新回复；
+  - **双轨星环右键浮盘**（`PetQuickMenu`）：饱满 Bold 字重与宽字距排版的新月 4 主瓣（内置实时待办数与倒计时徽标）+ 内轨 3 颗双行卫星胶囊（`校园网 SNNU` / `电脑状态 SYSTEM` / `显示桌面 WIN+D`）+ 底部双拼三态语音与系统底座，严格贴身零遮挡且支持左右屏幕自动镜像与右键秒关；
+  - **连续对话窗口**（`ChatWindow`）与 **悬浮输入胶囊**（`ChatInputBar`）：双形态一键互切，支持自定义 Q 版头像、多轮双语展示与自动跟随最新回复；
   - **可选中复制气泡**（`Bubble`）：支持鼠标划选复制、路径直跳与选中防误隐藏；
-  - **独立效率浮窗**：日历与便签（`NotesWindow`）、专注计时与迷你胶囊（`TimerWindow`）、框选截图与桌面置顶贴图（`RegionCaptureOverlay` / `PinnedScreenshotWidget`）、6 标签实时热生效设置中心（`SettingsDialog`）。
+  - **独立效率浮窗与新设置中心**：日历与便签（`NotesWindow`）、专注计时与迷你胶囊（`TimerWindow`）、框选截图与桌面置顶贴图（`RegionCaptureOverlay` / `PinnedScreenshotWidget`）、带 `Ctrl+F` 全局搜跳转、衬线铭牌、26 项中文技能开关与自定义头像替换的 6 标签设置中心（`SettingsDialog`）。
 
 ---
 
@@ -62,7 +62,7 @@ desktop-pet/
 │   ├── skills/                  # @skill 注册机制与 11 组 26 项内置电脑操作技能
 │   └── ui/                      # 透明主窗、气泡、对话窗、输入条、右键浮盘、截图、便签、计时、设置、托盘
 ├── tools/                       # 动画切图工具 webm_to_sprite.py / Ollama 启动脚本等
-└── tests/                       # unittest 自动化测试（57 项核心、技能、Agent、语音与 UI 用例）
+└── tests/                       # unittest 自动化测试（59 项核心、技能、Agent、语音、校园网与 UI 用例）
 ```
 
 ---

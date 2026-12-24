@@ -15,7 +15,14 @@ from PySide6.QtWidgets import (
 
 from pet.ui.icons import make_icon
 from pet.ui.path_links import open_path_in_explorer, render_bilingual_html, render_rich_html
-from pet.ui.theme import get_theme
+from pet.ui.theme import (
+    get_theme,
+    make_ui_font,
+    normalize_ui_font_key,
+    normalize_ui_font_scale,
+    resolve_ui_font_family,
+    ui_font_scale_factor,
+)
 
 
 QUICK_CHIPS = [
@@ -44,6 +51,8 @@ class ChatHistoryPopup(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setFixedSize(388, 272)
         self._theme = get_theme("snow_blue")
+        self._font_key = "noto_sans"
+        self._scale_key = "normal"
 
         root = QVBoxLayout(self)
         root.setContentsMargins(14, 12, 14, 12)
@@ -52,7 +61,7 @@ class ChatHistoryPopup(QWidget):
         header = QHBoxLayout()
         header.setSpacing(6)
         self.lbl_title = QLabel("对话记录", self)
-        self.lbl_title.setFont(QFont("Microsoft YaHei", 10, QFont.Weight.Bold))
+        self.lbl_title.setFont(make_ui_font(10.5, bold=True, ls=0.4, font_key=self._font_key, scale_key=self._scale_key))
         self.btn_clear = QPushButton("清空", self)
         self.btn_clear.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_clear.setFixedHeight(22)
@@ -71,7 +80,7 @@ class ChatHistoryPopup(QWidget):
         self.viewer.setOpenLinks(False)
         self.viewer.setOpenExternalLinks(False)
         self.viewer.anchorClicked.connect(lambda url: open_path_in_explorer(url.toString()))
-        self.viewer.setFont(QFont("Microsoft YaHei", 10))
+        self.viewer.setFont(make_ui_font(10.2, bold=False, ls=0.3, font_key=self._font_key, scale_key=self._scale_key))
         root.addWidget(self.viewer, 1)
 
         self._chip_buttons: list[QPushButton] = []
@@ -92,11 +101,23 @@ class ChatHistoryPopup(QWidget):
 
     def set_theme(self, theme_name: str):
         self._theme = get_theme(theme_name)
+        self._apply_styles()
+
+    def set_typography(self, font_key: str = "noto_sans", scale_key: str = "normal"):
+        self._font_key = normalize_ui_font_key(font_key)
+        self._scale_key = normalize_ui_font_scale(scale_key)
+        self.lbl_title.setFont(make_ui_font(10.5, bold=True, ls=0.4, font_key=self._font_key, scale_key=self._scale_key))
+        self.viewer.setFont(make_ui_font(10.2, bold=False, ls=0.3, font_key=self._font_key, scale_key=self._scale_key))
+        self._apply_styles()
+
+    def _apply_styles(self):
         t = self._theme
+        fam = resolve_ui_font_family(self._font_key)
+        fac = ui_font_scale_factor(self._scale_key)
         self.lbl_title.setStyleSheet(f"color: {t['text']}; background: transparent;")
         self.btn_clear.setStyleSheet(
             f"QPushButton {{ background: {t['card_alt']}; color: {t['text_muted']}; border: 1px solid {t['border']};"
-            f" border-radius: 6px; padding: 0 8px; font-size: 8pt; font-family: 'Microsoft YaHei'; }}"
+            f" border-radius: 6px; padding: 0 8px; font-size: {round(8.8 * fac, 2)}pt; font-family: '{fam}'; }}"
             f"QPushButton:hover {{ color: {t['danger']}; border-color: {t['danger']}; }}"
         )
         self.btn_close.setIcon(make_icon("close", t["text_muted"], 12))
@@ -110,7 +131,7 @@ class ChatHistoryPopup(QWidget):
         )
         chip_qss = (
             f"QPushButton {{ background: {t['card_alt']}; color: {t['text']}; border: 1px solid {t['border']};"
-            f" border-radius: 6px; font-family: 'Microsoft YaHei'; font-size: 9.5pt; padding: 2px 8px; }}"
+            f" border-radius: 6px; font-family: '{fam}'; font-size: {round(9.8 * fac, 2)}pt; padding: 2px 8px; }}"
             f"QPushButton:hover {{ border-color: {t['accent']}; color: {t['accent']}; }}"
         )
         for btn in self._chip_buttons:
@@ -216,6 +237,8 @@ class ChatInputBar(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setFixedSize(416, 50)
         self._theme = get_theme("snow_blue")
+        self._font_key = "noto_sans"
+        self._scale_key = "normal"
         self._sent_history: list[str] = []
         self._hist_cursor = 0
 
@@ -233,13 +256,13 @@ class ChatInputBar(QWidget):
 
         self.edit = QLineEdit(self)
         self.edit.setPlaceholderText("和真白说点什么… (↑↓)")
-        self.edit.setFont(QFont("Microsoft YaHei", 10.5))
+        self.edit.setFont(make_ui_font(10.6, bold=False, ls=0.3, font_key=self._font_key, scale_key=self._scale_key))
         self.edit.installEventFilter(self)
 
         self.btn_send = QPushButton("发送", self)
         self.btn_send.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_send.setFixedSize(56, 30)
-        self.btn_send.setFont(QFont("Microsoft YaHei", 10, QFont.Weight.Bold))
+        self.btn_send.setFont(make_ui_font(10.2, bold=True, ls=0.5, font_key=self._font_key, scale_key=self._scale_key))
 
         self.btn_expand = QPushButton("", self)
         self.btn_expand.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -263,6 +286,13 @@ class ChatInputBar(QWidget):
         layout.addWidget(self.btn_close)
 
         self.set_theme("snow_blue")
+
+    def set_typography(self, font_key: str = "noto_sans", scale_key: str = "normal"):
+        self._font_key = normalize_ui_font_key(font_key)
+        self._scale_key = normalize_ui_font_scale(scale_key)
+        self.edit.setFont(make_ui_font(10.6, bold=False, ls=0.3, font_key=self._font_key, scale_key=self._scale_key))
+        self.btn_send.setFont(make_ui_font(10.2, bold=True, ls=0.5, font_key=self._font_key, scale_key=self._scale_key))
+        self.update()
 
     def set_theme(self, theme_name: str):
         self._theme = get_theme(theme_name)

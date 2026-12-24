@@ -16,6 +16,8 @@ DEFAULTS = {
     "always_on_top": True,
     "lock_position": False,
     "theme": "snow_blue",
+    "ui_font": "noto_sans",         # noto_sans / misans / noto_serif / yahei
+    "ui_font_scale": "normal",      # compact / normal / large
     "startup_greeting": True,
     # 行为与主动陪伴
     "auto_wander": True,

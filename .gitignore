@@ -45,5 +45,6 @@ dist/
 pet_config.json
 pet_notes.json
 pet_history.json
+mashiro_avatar.png
 tts_cache/
 *.spec

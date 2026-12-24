@@ -41,7 +41,11 @@ from pet.core.event_bus import (
 from pet.core.logging import log, setup_logging
 from pet.core.state_machine import PetState, STATE_META, StateMachine, parse_pet_state
 from pet.paths import CONFIG, HISTORY_FILE
-from pet.services.campus_net import connect_campus_network
+from pet.services.campus_net import (
+    SystemWakeNetworkWatcher,
+    connect_campus_network,
+    is_transient_campus_error,
+)
 from pet.services.hotkey_service import HotkeyService
 from pet.services.notes_service import NotesService
 from pet.services.timer_service import TimerService
@@ -55,6 +59,7 @@ from pet.ui.pet_window import PetWindow
 from pet.ui.quick_menu import PetQuickMenu
 from pet.ui.screenshot_tool import PinnedScreenshotWidget, RegionCaptureOverlay
 from pet.ui.settings_dialog import SettingsDialog
+from pet.ui.theme import apply_app_typography
 from pet.ui.timer_window import TimerWindow
 from pet.ui.tray import Tray
 
@@ -72,12 +77,13 @@ class _CampusConnectWorker(QThread):
 
     done = Signal(bool, str, bool)
 
-    def __init__(self, config, parent=None):
+    def __init__(self, config, *, auto_mode: bool = False, parent=None):
         super().__init__(parent)
         self.config = dict(getattr(config, "data", config) or {})
+        self.auto_mode = bool(auto_mode)
 
     def run(self):
-        ok, msg, already_online = connect_campus_network(self.config)
+        ok, msg, already_online = connect_campus_network(self.config, auto_mode=self.auto_mode)
         self.done.emit(ok, msg, already_online)
 
 
@@ -207,11 +213,14 @@ class PetApp:
         self._note_reminder_timer.setInterval(15000)
         self._note_reminder_timer.timeout.connect(self._check_note_reminders)
 
-        self._last_wall_ts = time.time()
         self._campus_worker: _CampusConnectWorker | None = None
-        self._wake_timer = QTimer(self.window)
-        self._wake_timer.setInterval(5000)
-        self._wake_timer.timeout.connect(self._check_system_wake)
+        self._campus_retry_delays: list[int] = []
+        self._campus_last_ok_ts: float = 0.0
+        self._campus_retry_timer = QTimer(self.window)
+        self._campus_retry_timer.setSingleShot(True)
+        self._campus_retry_timer.timeout.connect(self._run_next_campus_auto_attempt)
+        self._wake_watcher = SystemWakeNetworkWatcher(parent=self.window)
+        self._wake_watcher.wake_triggered.connect(self._on_system_wake_or_network)
 
         # 7. 右下角系统托盘
         self.tray = Tray(
@@ -267,7 +276,20 @@ class PetApp:
             self.chat_window.set_ai_status("offline", "连续对话 · 已降级离线规则")
 
     def _apply_visual_settings(self, partial: dict):
-        """即时应用外观、透明度、主题与置顶/锁定属性。"""
+        """即时应用外观、字体字号、透明度、主题与置顶/锁定属性。"""
+        if "ui_font" in partial or "ui_font_scale" in partial:
+            fk = str(partial.get("ui_font") or self.config.get("ui_font", "noto_sans") or "noto_sans")
+            sk = str(partial.get("ui_font_scale") or self.config.get("ui_font_scale", "normal") or "normal")
+            apply_app_typography(fk, sk)
+            self.bubble.set_typography(fk, sk)
+            self.confirm_bubble.set_typography(fk, sk)
+            self.chat_bar.set_typography(fk, sk)
+            self.history_popup.set_typography(fk, sk)
+            self.chat_window.set_typography(fk, sk)
+            self.notes_window.set_typography(fk, sk)
+            self.timer_window.set_typography(fk, sk)
+            self.quick_menu.set_typography(fk, sk)
+            self.tray.set_typography(fk, sk)
         if "theme" in partial:
             tname = str(partial["theme"] or "snow_blue")
             self.window.set_theme(tname)
@@ -1236,6 +1258,8 @@ class PetApp:
             on_applied=self.apply_settings,
             on_open_chat=self.open_chat_window,
             on_open_notes_window=self.open_notes_window,
+            on_open_timer_window=self.open_timer_window,
+            on_avatar_changed=self._refresh_avatars,
             initial_tab=tab_index if tab_index is not None else 0,
         )
         dlg.finished.connect(lambda _=0: setattr(self, "_settings_dlg", None))
@@ -1243,6 +1267,11 @@ class PetApp:
         dlg.show()
         dlg.raise_()
         dlg.activateWindow()
+
+    def _refresh_avatars(self):
+        self.chat_window.refresh_avatar()
+        if self._settings_dlg is not None and self._settings_dlg.isVisible():
+            self._settings_dlg.refresh_avatar()
 
     def _check_note_reminders(self):
         """检查到点的单条待办提醒，以及可选的未完成待办定时汇总提醒。"""
@@ -1302,40 +1331,121 @@ class PetApp:
         else:
             self.show_bubble("⏰ 好哒，10 分钟后再叫你一次~", ms=2800)
 
-    def connect_campus_async(self, silent_if_online: bool = False):
+    def connect_campus_async(self, silent_if_online: bool = False, auto_mode: bool = False):
         """后台发起 SNNU 校园网连接与认证。"""
         if self._campus_worker is not None and self._campus_worker.isRunning():
             if not silent_if_online:
                 self.show_bubble("正在连接校园网，请稍等一两秒~", ms=2500)
             return
+        if not auto_mode:
+            # 手动发起连接时清空残留的后台退避队列
+            self._cancel_campus_retries()
         if not silent_if_online:
             self.show_bubble("正在检查并连接 SNNU 校园网…🌐", ms=6000)
 
-        w = _CampusConnectWorker(self.config, parent=self.window)
-        w.done.connect(lambda ok, msg, online: self._on_campus_connect_done(ok, msg, online, silent_if_online))
+        w = _CampusConnectWorker(self.config, auto_mode=auto_mode, parent=self.window)
+        w.done.connect(lambda ok, msg, online: self._on_campus_connect_done(ok, msg, online, silent_if_online, auto_mode))
         w.finished.connect(w.deleteLater)
         w.finished.connect(lambda: setattr(self, "_campus_worker", None))
         self._campus_worker = w
         w.start()
 
-    def _on_campus_connect_done(self, ok: bool, msg: str, already_online: bool, silent_if_online: bool):
-        if silent_if_online and already_online:
-            return
-        self._trigger_emotion("happy" if ok else "sad")
-        if msg:
-            self.show_bubble(msg, ms=6500)
+    def _cancel_campus_retries(self):
+        self._campus_retry_delays.clear()
+        if self._campus_retry_timer.isActive():
+            self._campus_retry_timer.stop()
 
-    def _check_system_wake(self):
-        """通过挂钟时间跳变感知电脑刚从合盖/睡眠唤醒，自动静默重连校园网。"""
-        now_wall = time.time()
-        gap = now_wall - self._last_wall_ts
-        self._last_wall_ts = now_wall
-        if gap >= 15.0 and bool(self.config.get("campus_auto_reconnect", True)):
-            acc = str(self.config.get("campus_account", "") or "").strip()
-            pwd = str(self.config.get("campus_password", "") or "").strip()
-            if acc and pwd:
-                log.info("检测到系统睡眠/合盖唤醒（跨度 %.1f 秒），4 秒后自动重连校园网", gap)
-                QTimer.singleShot(4000, lambda: self.connect_campus_async(silent_if_online=True))
+    def _schedule_next_campus_retry(self):
+        if not self._campus_retry_delays:
+            return
+        delay_sec = self._campus_retry_delays.pop(0)
+        log.info("校园网网卡/DHCP 尚未就绪，将在 %d 秒后静默重试（剩余 %d 次）", delay_sec, len(self._campus_retry_delays))
+        self._campus_retry_timer.start(max(1000, int(delay_sec * 1000)))
+
+    def _run_next_campus_auto_attempt(self):
+        if not bool(self.config.get("campus_auto_reconnect", True)):
+            self._cancel_campus_retries()
+            return
+        acc = str(self.config.get("campus_account", "") or "").strip()
+        pwd = str(self.config.get("campus_password", "") or "").strip()
+        if not (acc and pwd):
+            self._cancel_campus_retries()
+            return
+        if self._campus_worker is not None and self._campus_worker.isRunning():
+            # 上一次仍在执行，4 秒后再查
+            self._campus_retry_timer.start(4000)
+            return
+        self.connect_campus_async(silent_if_online=True, auto_mode=True)
+
+    def _on_campus_connect_done(
+        self,
+        ok: bool,
+        msg: str,
+        already_online: bool,
+        silent_if_online: bool,
+        auto_mode: bool = False,
+    ):
+        if ok:
+            self._cancel_campus_retries()
+            self._campus_last_ok_ts = time.monotonic()
+            if silent_if_online and already_online:
+                return
+            self._trigger_emotion("happy")
+            if msg:
+                self.show_bubble(msg, ms=6500)
+            return
+
+        if str(msg or "").startswith("SKIP_OTHER_WIFI:"):
+            self._cancel_campus_retries()
+            log.info("当前已连接非校园网 Wi-Fi（%s），跳过自动重连校园网", msg.split(":", 1)[1])
+            return
+
+        if auto_mode and is_transient_campus_error(msg):
+            if self._campus_retry_delays:
+                self._schedule_next_campus_retry()
+            else:
+                log.info("本轮校园网自动重连窗口结束（末次原因：%s），等待下次网络就绪事件自动接力", msg)
+            return
+
+        self._cancel_campus_retries()
+        self._trigger_emotion("sad")
+        if msg:
+            clean_msg = msg[len("TRANSIENT:"):] if msg.startswith("TRANSIENT:") else msg
+            self.show_bubble(clean_msg, ms=6500)
+
+    def _on_system_wake_or_network(self, reason: str):
+        """统一响应休眠恢复 / 开盖 / 亮屏 / 锁屏解锁 / NLM 局域网就绪与 Captive Portal 事件。"""
+        if not bool(self.config.get("campus_auto_reconnect", True)):
+            return
+        acc = str(self.config.get("campus_account", "") or "").strip()
+        pwd = str(self.config.get("campus_password", "") or "").strip()
+        if not (acc and pwd):
+            return
+
+        now = time.monotonic()
+        # NLM 网卡抖动防抖：刚确认在线 8 秒内忽略重复的 network_online_check
+        if reason == "network_online_check" and (now - self._campus_last_ok_ts) < 8.0:
+            return
+
+        if reason in ("power_resume", "lid_open", "wall_clock_jump", "display_on"):
+            # 覆盖笔记本唤醒后 3s ~ 150s 缓慢 DHCP 识别全过程（相邻退避间隔秒数）
+            schedule = [3, 6, 10, 14, 18, 25, 30, 35]
+            log.info("感知系统唤醒/开盖事件（%s），启动校园网多阶段自动重连", reason)
+            # 若本轮唤醒已在执行，不重置短延迟，避免连发事件无限推迟首次探测
+            if self._campus_retry_timer.isActive() and self._campus_retry_timer.remainingTime() <= 4000:
+                if len(self._campus_retry_delays) < 4:
+                    self._campus_retry_delays = [6, 12, 18, 25, 30, 35]
+                return
+            self._campus_retry_delays = schedule[1:]
+            self._campus_retry_timer.start(schedule[0] * 1000)
+        elif reason in ("session_unlock", "network_local", "captive_portal", "network_online_check"):
+            # 解锁或 Windows NLM 刚完成 DHCP / 检测到 Portal 时，立刻把下一次探测提前到 2 秒内！
+            log.info("感知解锁/网络状态就绪事件（%s），2 秒后加速执行校园网静默认证", reason)
+            tail = [6, 14, 24] if reason != "network_online_check" else [10]
+            if len(self._campus_retry_delays) < len(tail):
+                self._campus_retry_delays = list(tail)
+            if self._campus_worker is None or not self._campus_worker.isRunning():
+                self._campus_retry_timer.start(2000)
 
     # ---------- 生命周期 ----------
     def start(self):
@@ -1345,8 +1455,7 @@ class PetApp:
         self.tray.show()
         self.behavior.start()
         self._note_reminder_timer.start()
-        self._last_wall_ts = time.time()
-        self._wake_timer.start()
+        self._wake_watcher.start(self.window)
         self.assets.preload_background()
         provider = str(self.config.get("tts_provider", "gpt_sovits") or "gpt_sovits").lower()
         if provider == "gpt_sovits" and self.tts.enabled:
@@ -1383,8 +1492,8 @@ class PetApp:
         self.behavior.stop()
         if self._note_reminder_timer.isActive():
             self._note_reminder_timer.stop()
-        if self._wake_timer.isActive():
-            self._wake_timer.stop()
+        self._cancel_campus_retries()
+        self._wake_watcher.stop()
         if self._campus_worker is not None and self._campus_worker.isRunning():
             self._campus_worker.wait(1500)
         self.hotkey_service.unregister()

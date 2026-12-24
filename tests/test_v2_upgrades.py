@@ -2225,6 +2225,240 @@ class TestV21SearchLinksParserAndSensing(unittest.TestCase):
                 pl_w.close()
                 mock_pl_stop.assert_not_called()
 
+    def test_v211_campus_wake_listener_and_settings_v3_redesign(self):
+        """验证开盖/唤醒/解锁/DHCP瞬态重试机制、v3设置中心搜索跳转与自定义Q版头像读写同步。"""
+        from PySide6.QtGui import QImage
+        from pet.services.campus_net import (
+            PBT_APMRESUMEAUTOMATIC,
+            PBT_APMRESUMESUSPEND,
+            PBT_POWERSETTINGCHANGE,
+            WM_POWERBROADCAST,
+            WM_WTSSESSION_CHANGE,
+            WTS_SESSION_UNLOCK,
+            _GUID_DISPLAY_BYTES,
+            _GUID_LIDSWITCH_BYTES,
+            connect_campus_network,
+            is_transient_campus_error,
+            parse_power_broadcast_event,
+        )
+        from pet.ui.avatar_utils import load_mashiro_avatar, reset_custom_avatar, save_custom_avatar
+        from pet.ui.chat_window import ChatWindow
+        from pet.ui.theme import THEMES
+
+        # 1) Win32 电源恢复 / 开盖 / 亮屏 / 锁屏解锁消息解析（含初始状态不误触发校验）
+        self.assertEqual(parse_power_broadcast_event(WM_POWERBROADCAST, PBT_APMRESUMEAUTOMATIC)[0], "power_resume")
+        self.assertEqual(parse_power_broadcast_event(WM_POWERBROADCAST, PBT_APMRESUMESUSPEND)[0], "power_resume")
+        self.assertEqual(parse_power_broadcast_event(WM_WTSSESSION_CHANGE, WTS_SESSION_UNLOCK)[0], "session_unlock")
+
+        # 首次收到盖子开启(1)不误触发；从合盖(0)变为开盖(1)才触发 lid_open
+        r0, lid0, disp0 = parse_power_broadcast_event(
+            WM_POWERBROADCAST, PBT_POWERSETTINGCHANGE, setting_guid_bytes=_GUID_LIDSWITCH_BYTES, setting_val=1
+        )
+        self.assertIsNone(r0)
+        self.assertEqual(lid0, 1)
+        r1, lid1, _ = parse_power_broadcast_event(
+            WM_POWERBROADCAST, PBT_POWERSETTINGCHANGE, setting_guid_bytes=_GUID_LIDSWITCH_BYTES, setting_val=0, last_lid=lid0
+        )
+        self.assertIsNone(r1)
+        self.assertEqual(lid1, 0)
+        r2, lid2, _ = parse_power_broadcast_event(
+            WM_POWERBROADCAST, PBT_POWERSETTINGCHANGE, setting_guid_bytes=_GUID_LIDSWITCH_BYTES, setting_val=1, last_lid=lid1
+        )
+        self.assertEqual(r2, "lid_open")
+        self.assertEqual(lid2, 1)
+
+        rd1, _, d1 = parse_power_broadcast_event(
+            WM_POWERBROADCAST, PBT_POWERSETTINGCHANGE, setting_guid_bytes=_GUID_DISPLAY_BYTES, setting_val=0, last_display=disp0
+        )
+        self.assertIsNone(rd1)
+        rd2, _, _ = parse_power_broadcast_event(
+            WM_POWERBROADCAST, PBT_POWERSETTINGCHANGE, setting_guid_bytes=_GUID_DISPLAY_BYTES, setting_val=1, last_display=d1
+        )
+        self.assertEqual(rd2, "display_on")
+
+        # 2) auto_mode 下的三种关键保护：已在线直接静默返回 / 连在其他 Wi-Fi 不抢切 / DHCP 未就绪返回 TRANSIENT 供静默重试
+        cfg_c = {"campus_ssid": "SNNU", "campus_account": "42512213", "campus_password": "secret"}
+        with patch("pet.services.campus_net.check_internet_online", return_value=(True, "")):
+            ok_on, _, alr = connect_campus_network(cfg_c, auto_mode=True)
+            self.assertTrue(ok_on and alr)
+
+        with patch("pet.services.campus_net.check_internet_online", return_value=(False, "")), patch(
+            "pet.services.campus_net.get_current_wifi_ssid", return_value="HomeWiFi_5G"
+        ):
+            ok_other, msg_other, _ = connect_campus_network(cfg_c, auto_mode=True)
+            self.assertFalse(ok_other)
+            self.assertTrue(msg_other.startswith("SKIP_OTHER_WIFI:"))
+            self.assertFalse(is_transient_campus_error(msg_other))
+
+        with patch("pet.services.campus_net.check_internet_online", return_value=(False, "")), patch(
+            "pet.services.campus_net.get_current_wifi_ssid", return_value="SNNU"
+        ), patch("pet.services.campus_net._wait_portal_reachable", return_value=False):
+            ok_dhcp, msg_dhcp, _ = connect_campus_network(cfg_c, auto_mode=True)
+            self.assertFalse(ok_dhcp)
+            self.assertTrue(msg_dhcp.startswith("TRANSIENT:"))
+            self.assertTrue(is_transient_campus_error(msg_dhcp))
+
+        # 3) 自定义 Q 版头像裁方保存、恢复默认与 SettingsDialog v3 悬浮搜索直达 + 全 4 主题切换
+        _ensure_qapp()
+        with tempfile.TemporaryDirectory() as td:
+            src_img = Path(td) / "sample_q.png"
+            im = QImage(300, 200, QImage.Format.Format_ARGB32)
+            im.fill(0xFFAABBFF)
+            self.assertTrue(im.save(str(src_img), "PNG"))
+            dst_av = Path(td) / "mashiro_avatar.png"
+            saved = save_custom_avatar(src_img, dest=dst_av)
+            self.assertTrue(saved.exists())
+            saved_im = QImage(str(saved))
+            self.assertEqual(saved_im.width(), saved_im.height())
+            self.assertEqual(saved_im.width(), 200)
+            self.assertTrue(reset_custom_avatar(dest=dst_av))
+            self.assertFalse(dst_av.exists())
+
+            cfg = Config(Path(td) / "cfg_v3.json")
+            am = AssetManager(max_cached_clips=2)
+            am.preload(["idle"])
+            ns = NotesService(Path(td) / "notes_v3.json")
+            ts = TimerService()
+            dlg = SettingsDialog(config=cfg, asset_manager=am, notes_service=ns, timer_service=ts)
+            try:
+                dlg.show()
+                # 悬浮全局搜索「校园网」可命中并一键跳转至 tab 4 sub 0
+                dlg.ed_search.setText("校园网")
+                self.assertTrue(dlg._search_popover.isVisible())
+                self.assertGreaterEqual(len(dlg._search_popover._hits), 1)
+                dlg._search_popover.confirm_current()
+                self.assertEqual(dlg.stack.currentIndex(), 4)
+                self.assertEqual(dlg.skills_sub_stack.currentIndex(), 0)
+                self.assertFalse(dlg._search_popover.isVisible())
+
+                # 搜索「原声」跳至 tab 3 sub 2
+                dlg.ed_search.setText("原声")
+                dlg._search_popover.confirm_current()
+                self.assertEqual(dlg.stack.currentIndex(), 3)
+                self.assertEqual(dlg.tts_sub_stack.currentIndex(), 2)
+
+                # CheckChip 芯片读写与四套主题热切无报错
+                dlg.sw_tts_reply.setChecked(False)
+                self.assertFalse(dlg._collect_settings()["tts_auto_speak_reply"])
+                for tk in THEMES:
+                    dlg._select_theme(tk)
+                cw = ChatWindow(asset_manager=am)
+                cw.refresh_avatar()
+                cw.close()
+                pm_av = load_mashiro_avatar(am, size=72, dpr=2.0)
+                self.assertIsNotNone(pm_av)
+            finally:
+                ts.cancel()
+                dlg.close()
+
+    def test_v212_global_typography_and_quick_menu_v6(self):
+        """验证 v6 全局字体/字号引擎、设置中心实时预览与取消回滚、技能中文名及右键浮盘同步。"""
+        from pet.ui.chat_window import ChatWindow
+        from pet.ui.notes_window import NotesWindow
+        from pet.ui.quick_menu import PetQuickMenu
+        from pet.ui.settings_dialog import _SKILL_CN_NAMES
+        from pet.ui.theme import (
+            apply_app_typography,
+            current_ui_typography,
+            make_ui_font,
+            normalize_ui_font_key,
+            normalize_ui_font_scale,
+            resolve_ui_font_family,
+            ui_font_scale_factor,
+        )
+        from pet.ui.timer_window import TimerWindow
+
+        _ensure_qapp()
+
+        # 1) 字体与字号引擎规范化、回退与缩放因子
+        self.assertEqual(normalize_ui_font_key("misans"), "misans")
+        self.assertEqual(normalize_ui_font_key("unknown_font"), "noto_sans")
+        self.assertEqual(normalize_ui_font_scale("large"), "large")
+        self.assertEqual(normalize_ui_font_scale("huge"), "normal")
+        self.assertAlmostEqual(ui_font_scale_factor("compact"), 0.92, places=2)
+        self.assertAlmostEqual(ui_font_scale_factor("normal"), 1.00, places=2)
+        self.assertAlmostEqual(ui_font_scale_factor("large"), 1.08, places=2)
+        for fk in ("noto_sans", "misans", "noto_serif", "yahei"):
+            self.assertTrue(len(resolve_ui_font_family(fk)) > 0)
+
+        apply_app_typography("misans", "large")
+        self.assertEqual(current_ui_typography(), ("misans", "large"))
+        f_def = make_ui_font(10.0)
+        self.assertAlmostEqual(f_def.pointSizeF(), 10.8, places=1)
+        apply_app_typography("noto_sans", "normal")
+
+        # 2) SettingsDialog v6 字体字号实时切换、搜索「字体」直达与取消回滚
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Config(Path(td) / "cfg_v6.json")
+            self.assertEqual(cfg.get("ui_font"), "noto_sans")
+            self.assertEqual(cfg.get("ui_font_scale"), "normal")
+            am = AssetManager(max_cached_clips=2)
+            am.preload(["idle"])
+            ns = NotesService(Path(td) / "notes_v6.json")
+            ts = TimerService()
+            previews: list[dict] = []
+            dlg = SettingsDialog(
+                config=cfg,
+                asset_manager=am,
+                notes_service=ns,
+                timer_service=ts,
+                on_live_preview=lambda p: previews.append(dict(p)),
+            )
+            try:
+                dlg.show()
+                dlg._select_ui_font("noto_serif")
+                dlg._select_ui_font_scale("large")
+                collected = dlg._collect_settings()
+                self.assertEqual(collected["ui_font"], "noto_serif")
+                self.assertEqual(collected["ui_font_scale"], "large")
+                self.assertTrue(any(p.get("ui_font") == "noto_serif" for p in previews))
+                self.assertTrue(any(p.get("ui_font_scale") == "large" for p in previews))
+
+                # 全部注册技能都拥有中文易读标题映射
+                from pet.skills.base import REGISTRY
+                self.assertGreaterEqual(len(_SKILL_CN_NAMES), 20)
+                self.assertIn("read_file_preview", _SKILL_CN_NAMES)
+                self.assertIn("connect_campus_wifi", _SKILL_CN_NAMES)
+                for sk_name in REGISTRY:
+                    self.assertIn(sk_name, _SKILL_CN_NAMES)
+
+                # 搜索「字体」跳转至外观与窗口页
+                dlg.switch_tab(3)
+                dlg.ed_search.setText("字体")
+                self.assertTrue(dlg._search_popover.isVisible())
+                dlg._search_popover.confirm_current()
+                self.assertEqual(dlg.stack.currentIndex(), 0)
+
+                # 未保存取消应通过 on_live_preview 回滚字体与字号
+                dlg.reject()
+                self.assertEqual(previews[-1].get("ui_font"), "noto_sans")
+                self.assertEqual(previews[-1].get("ui_font_scale"), "normal")
+            finally:
+                ts.cancel()
+                dlg.close()
+
+            # 3) PetQuickMenu v6 与全部附属 UI 窗口支持热切字体字号
+            qm = PetQuickMenu(asset_manager=am)
+            self.assertEqual(qm.width(), 460)
+            self.assertEqual(qm.height(), 352)
+            qm.set_theme("starlight")
+            qm.set_typography("misans", "large")
+            qm.set_theme("midnight")
+            qm.set_typography("noto_sans", "normal")
+            qm.close()
+
+            bub = Bubble()
+            cb = ConfirmBubble()
+            bar = ChatInputBar()
+            hist = ChatHistoryPopup()
+            cw = ChatWindow(asset_manager=am)
+            nw = NotesWindow(notes_service=ns, timer_service=ts, config=cfg)
+            tw = TimerWindow(timer_service=ts)
+            for w in (bub, cb, bar, hist, cw, nw, tw):
+                w.set_typography("misans", "compact")
+                w.set_typography("noto_sans", "normal")
+                w.close()
+
 
 if __name__ == "__main__":
     unittest.main()

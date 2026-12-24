@@ -12,7 +12,14 @@ from pet.ui.path_links import (
     open_path_in_explorer,
     render_bilingual_html,
 )
-from pet.ui.theme import get_theme
+from pet.ui.theme import (
+    get_theme,
+    make_ui_font,
+    normalize_ui_font_key,
+    normalize_ui_font_scale,
+    resolve_ui_font_family,
+    ui_font_scale_factor,
+)
 
 DEFAULT_MS = 4000
 
@@ -41,8 +48,9 @@ class Bubble(QWidget):
         self._spoken_lang = ""
         self._zh_text = ""
         self._plain_text = ""
-        self._font = QFont("Microsoft YaHei")
-        self._font.setPointSizeF(10.5)
+        self._font_key = "noto_sans"
+        self._scale_key = "normal"
+        self._font = make_ui_font(10.6, bold=False, ls=0.35, font_key=self._font_key, scale_key=self._scale_key)
         self._theme = get_theme("snow_blue")
         self._last_ms = DEFAULT_MS
         self._pinned_for_speech = False
@@ -84,6 +92,16 @@ class Bubble(QWidget):
         self._theme = get_theme(theme_name)
         self._apply_theme_styles()
         if self._text:
+            self._render_label_html()
+        self.update()
+
+    def set_typography(self, font_key: str = "noto_sans", scale_key: str = "normal"):
+        self._font_key = normalize_ui_font_key(font_key)
+        self._scale_key = normalize_ui_font_scale(scale_key)
+        self._font = make_ui_font(10.6, bold=False, ls=0.35, font_key=self._font_key, scale_key=self._scale_key)
+        self.setFont(self._font)
+        self._label.setFont(self._font)
+        if self._text and self.isVisible():
             self._render_label_html()
         self.update()
 
@@ -263,8 +281,10 @@ class ConfirmBubble(QWidget):
 
         self._title = "敏感操作确认"
         self._text = ""
-        self._font = QFont("Microsoft YaHei", 10)
-        self._title_font = QFont("Microsoft YaHei", 10.5, QFont.Weight.Bold)
+        self._font_key = "noto_sans"
+        self._scale_key = "normal"
+        self._font = make_ui_font(10.2, bold=False, ls=0.3, font_key=self._font_key, scale_key=self._scale_key)
+        self._title_font = make_ui_font(10.8, bold=True, ls=0.4, font_key=self._font_key, scale_key=self._scale_key)
         self._theme = get_theme("snow_blue")
         self.setFont(self._font)
         self._callback = None
@@ -284,16 +304,27 @@ class ConfirmBubble(QWidget):
         self._apply_theme_styles()
         self.update()
 
+    def set_typography(self, font_key: str = "noto_sans", scale_key: str = "normal"):
+        self._font_key = normalize_ui_font_key(font_key)
+        self._scale_key = normalize_ui_font_scale(scale_key)
+        self._font = make_ui_font(10.2, bold=False, ls=0.3, font_key=self._font_key, scale_key=self._scale_key)
+        self._title_font = make_ui_font(10.8, bold=True, ls=0.4, font_key=self._font_key, scale_key=self._scale_key)
+        self.setFont(self._font)
+        self._apply_theme_styles()
+        self.update()
+
     def _apply_theme_styles(self):
         t = self._theme
+        fam = resolve_ui_font_family(self._font_key)
+        pt = round(9.6 * ui_font_scale_factor(self._scale_key), 2)
         self.btn_ok.setStyleSheet(
             f"QPushButton {{ background: {t['warn_border']}; color: #FFFFFF; border: none;"
-            f" border-radius: 7px; font-family: 'Microsoft YaHei'; font-size: 9pt; font-weight: bold; }}"
+            f" border-radius: 7px; font-family: '{fam}'; font-size: {pt}pt; font-weight: 700; }}"
             f"QPushButton:hover {{ background: #B45309; }}"
         )
         self.btn_cancel.setStyleSheet(
             f"QPushButton {{ background: {t['card']}; color: {t['text']}; border: 1px solid {t['border']};"
-            f" border-radius: 7px; font-family: 'Microsoft YaHei'; font-size: 9pt; }}"
+            f" border-radius: 7px; font-family: '{fam}'; font-size: {pt}pt; }}"
             f"QPushButton:hover {{ border-color: {t['accent']}; }}"
         )
 

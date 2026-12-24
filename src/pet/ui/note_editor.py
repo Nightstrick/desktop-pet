@@ -23,7 +23,7 @@ from PySide6.QtWidgets import (
 
 from pet.services.notes_service import format_repeat_label, normalize_repeat, parse_remind_time
 from pet.ui.icons import make_icon
-from pet.ui.theme import SegmentedControl, ToggleSwitch, build_dialog_qss, build_menu_qss, get_theme
+from pet.ui.theme import SegmentedControl, ToggleSwitch, build_dialog_qss, build_menu_qss, get_theme, make_ui_font
 
 
 _WEEKDAY_CN = ("星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日")
@@ -83,7 +83,7 @@ class _DayCellButton(QPushButton):
         self.setMinimumSize(34, 36)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setFont(QFont("Microsoft YaHei", 9.5))
+        self.setFont(make_ui_font(9.8, bold=False, ls=0.25))
 
     def set_dot(self, has_dot: bool, color: str):
         self._has_dot = bool(has_dot)
@@ -124,7 +124,7 @@ class MiniCalendarWidget(QFrame):
         hdr = QHBoxLayout()
         hdr.setSpacing(6)
         self.lbl_month = QLabel("", self)
-        self.lbl_month.setFont(QFont("Microsoft YaHei", 12, QFont.Weight.Bold))
+        self.lbl_month.setFont(make_ui_font(12.2, bold=True, ls=0.45))
 
         self.btn_prev = QPushButton("‹", self)
         self.btn_today = QPushButton("今", self)
@@ -159,7 +159,7 @@ class MiniCalendarWidget(QFrame):
         for col_i, w_name in enumerate(("一", "二", "三", "四", "五", "六", "日")):
             wl = QLabel(w_name, self)
             wl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            wl.setFont(QFont("Microsoft YaHei", 8.5))
+            wl.setFont(make_ui_font(9.0, bold=False, ls=0.25))
             wl.setFixedHeight(22)
             grid.addWidget(wl, 0, col_i)
             self._week_labels.append(wl)
@@ -226,6 +226,14 @@ class MiniCalendarWidget(QFrame):
     def apply_theme(self, theme: dict):
         self._theme = theme
         self._render_grid()
+
+    def apply_typography(self, font_key: str = "noto_sans", scale_key: str = "normal"):
+        self.lbl_month.setFont(make_ui_font(12.2, bold=True, ls=0.45, font_key=font_key, scale_key=scale_key))
+        for wl in self._week_labels:
+            wl.setFont(make_ui_font(9.0, bold=False, ls=0.25, font_key=font_key, scale_key=scale_key))
+        for btn in self._day_buttons:
+            btn.setFont(make_ui_font(9.8, bold=False, ls=0.25, font_key=font_key, scale_key=scale_key))
+        self.update()
 
     def _render_grid(self):
         t = self._theme
@@ -346,7 +354,7 @@ class NoteItemCard(QFrame):
 
         self.lbl_title = QLabel(str(self.item.get("content", "")), self)
         self.lbl_title.setWordWrap(True)
-        self.lbl_title.setFont(QFont("Microsoft YaHei", 10.2))
+        self.lbl_title.setFont(make_ui_font(10.5, bold=False, ls=0.3))
         if done:
             self.lbl_title.setStyleSheet(f"color: {theme['text_muted']}; text-decoration: line-through; background: transparent;")
         else:
@@ -372,7 +380,7 @@ class NoteItemCard(QFrame):
                 r_bg, r_fg = theme["accent_soft"], theme["accent"]
                 r_txt = f"⏰ {friendly}"
             lbl_rem = QLabel(r_txt, self)
-            lbl_rem.setFont(QFont("Microsoft YaHei", 8.5))
+            lbl_rem.setFont(make_ui_font(9.0, bold=False, ls=0.25))
             lbl_rem.setStyleSheet(
                 f"background: {r_bg}; color: {r_fg}; border-radius: 5px; padding: 1px 6px;"
             )
@@ -382,7 +390,7 @@ class NoteItemCard(QFrame):
         tag_s = str(self.item.get("tag") or "").strip()
         if tag_s:
             lbl_tag = QLabel(f"#{tag_s}", self)
-            lbl_tag.setFont(QFont("Microsoft YaHei", 8.5))
+            lbl_tag.setFont(make_ui_font(9.0, bold=False, ls=0.25))
             lbl_tag.setStyleSheet(
                 f"background: {theme['card_alt']}; color: {theme['text_muted']}; border-radius: 5px; padding: 1px 6px;"
             )
@@ -391,7 +399,7 @@ class NoteItemCard(QFrame):
 
         if (self.item.get("kind") or "todo") == "note":
             lbl_kind = QLabel("便签", self)
-            lbl_kind.setFont(QFont("Microsoft YaHei", 8.5))
+            lbl_kind.setFont(make_ui_font(9.0, bold=False, ls=0.25))
             lbl_kind.setStyleSheet(
                 f"background: {theme['card_alt']}; color: {theme['text_muted']}; border-radius: 5px; padding: 1px 6px;"
             )
@@ -400,7 +408,7 @@ class NoteItemCard(QFrame):
 
         if not has_meta and self.item.get("created_at"):
             lbl_dt = QLabel(str(self.item.get("created_at", "")), self)
-            lbl_dt.setFont(QFont("Microsoft YaHei", 8.2))
+            lbl_dt.setFont(make_ui_font(8.8, bold=False, ls=0.2))
             lbl_dt.setStyleSheet(f"color: {theme['text_muted']}; background: transparent;")
             meta_row.addWidget(lbl_dt)
             has_meta = True

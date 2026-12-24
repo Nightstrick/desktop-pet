@@ -16,7 +16,12 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import QToolTip, QWidget
 
 from pet.services.tts_service import TTS_LANG_BADGES, normalize_tts_language
-from pet.ui.theme import get_theme
+from pet.ui.theme import (
+    get_theme,
+    make_ui_font,
+    normalize_ui_font_key,
+    normalize_ui_font_scale,
+)
 
 
 def compute_non_overlapping_menu_pos(
@@ -87,11 +92,23 @@ def compute_non_overlapping_menu_pos(
     return best_pt
 
 
-def _ui_font(pt: float, weight: QFont.Weight = QFont.Weight.Normal, family: str = "Microsoft YaHei") -> QFont:
-    f = QFont(family)
-    f.setPointSizeF(float(pt))
-    f.setWeight(weight)
-    return f
+def _ui_font(
+    pt: float,
+    weight: QFont.Weight = QFont.Weight.Bold,
+    family: str = "",
+    *,
+    ls: float = 0.0,
+    font_key: str = "noto_sans",
+    scale_key: str = "normal",
+) -> QFont:
+    return make_ui_font(
+        pt,
+        weight=weight,
+        ls=ls,
+        font_key=font_key,
+        scale_key=scale_key,
+        family_override=family,
+    )
 
 
 def _orbit_palette(theme_name: str) -> dict:
@@ -129,7 +146,7 @@ def _orbit_palette(theme_name: str) -> dict:
                 "desktop": "#0D9488",
             },
         }
-    if theme_name == "obsidian":
+    if theme_name in ("obsidian", "midnight"):
         return {
             "is_dark": True,
             "hero_c1": "#5B7CFA",
@@ -174,13 +191,13 @@ def _orbit_palette(theme_name: str) -> dict:
             "rail_c2": QColor(112, 128, 216, 168),
             "rail_c3": QColor(186, 152, 114, 48),
             "node": QColor(96, 122, 224, 200),
-            "pill_bg": QColor(255, 252, 246, 242),
-            "pill_bg_hover": QColor(248, 244, 255, 250),
+            "pill_bg": QColor(255, 252, 246, 246),
+            "pill_bg_hover": QColor(248, 244, 255, 252),
             "pill_border": QColor(220, 212, 204, 232),
-            "text": "#2C2836",
-            "text_sub": "#5C546A",
-            "dot_sep": "#D6CEC6",
-            "danger": "#DC4C5E",
+            "text": "#1F1B2B",
+            "text_sub": "#433B52",
+            "dot_sep": "#C8C0B8",
+            "danger": "#D13F52",
             "petals": {
                 "notes": ("#D47C2A", "#FFFEFB", "#FDF4E7", "#ECD9BF"),
                 "shot": ("#3B6FD8", "#FDFEFF", "#EEF3FF", "#CDDDF8"),
@@ -251,9 +268,9 @@ class PetQuickMenu(QWidget):
     toggle_visible = Signal()
     request_quit = Signal()
 
-    # 逻辑画布尺寸：紧凑贴身（404 × 314），给右侧三颗双行卫星留出饱满排版空间且紧贴人物
-    CANVAS_W = 404
-    CANVAS_H = 314
+    # v6 舒展画布尺寸（460 × 352）：饱满大字重 + 宽字距，兼顾清晰呼吸感与零遮挡人物
+    CANVAS_W = 460
+    CANVAS_H = 352
 
     def __init__(self, asset_manager=None, parent=None):
         super().__init__(parent)
@@ -261,6 +278,8 @@ class PetQuickMenu(QWidget):
         self._theme_name = "sakura"
         self._theme = get_theme("sakura")
         self._pal = _orbit_palette("sakura")
+        self._font_key = "noto_sans"
+        self._scale_key = "normal"
         self._pet_name = "真白"
         self._locked = False
         self._tts_enabled = False
@@ -314,6 +333,11 @@ class PetQuickMenu(QWidget):
         self._pal = _orbit_palette(self._theme_name)
         self.update()
 
+    def set_typography(self, font_key: str = "noto_sans", scale_key: str = "normal"):
+        self._font_key = normalize_ui_font_key(font_key)
+        self._scale_key = normalize_ui_font_scale(scale_key)
+        self.update()
+
     def set_tts_state(self, enabled: bool, language: str = "", loading: bool = False):
         self._tts_enabled = bool(enabled)
         self._tts_loading = bool(loading)
@@ -341,38 +365,38 @@ class PetQuickMenu(QWidget):
         return x
 
     def _rebuild_geometry(self):
-        """计算 B2-3 双轨星环的全部控件矩形、轨道圆弧与点击命中区。"""
-        # 1) 外轨 4 片轻盈新月花瓣（以 side="left" 为基准定义，side="right" 自动镜像）
-        r_chat = QRectF(self._mx(34, 224), 14, 224, 52)
-        r_chat_bar = QRectF(r_chat.right() - 72, r_chat.center().y() - 13, 60, 26)
-        r_notes = QRectF(self._mx(12, 218), 76, 218, 46)
-        r_shot = QRectF(self._mx(14, 218), 132, 218, 46)
-        r_timer = QRectF(self._mx(38, 218), 188, 218, 46)
+        """计算 B2-3 v6 舒展双轨星环的全部控件矩形、轨道圆弧与点击命中区。"""
+        # 1) 外轨 4 片饱满新月花瓣（以 side="left" 为基准定义，side="right" 自动镜像）
+        r_chat = QRectF(self._mx(36, 246), 12, 246, 58)
+        r_chat_bar = QRectF(r_chat.right() - 90, r_chat.center().y() - 15.5, 78, 31)
+        r_notes = QRectF(self._mx(16, 240), 80, 240, 52)
+        r_shot = QRectF(self._mx(16, 240), 142, 240, 52)
+        r_timer = QRectF(self._mx(36, 240), 204, 240, 52)
 
-        # 2) 内轨 3 颗卫星胶囊（饱满双行卡片 98×40：色条 + 粗体标题 + 英文/热键微标，与左侧花瓣语言统一）
-        m1_r = QRectF(self._mx(294, 98), 46, 98, 40)
-        m2_r = QRectF(self._mx(280, 98), 108, 98, 40)
-        m3_r = QRectF(self._mx(294, 98), 170, 98, 40)
+        # 2) 内轨 3 颗卫星胶囊（饱满双行卡片 132×50）
+        m1_r = QRectF(self._mx(310, 132), 50, 132, 50)
+        m2_r = QRectF(self._mx(296, 132), 126, 132, 50)
+        m3_r = QRectF(self._mx(310, 132), 202, 132, 50)
 
         if self._dock_side == "right":
-            m1_dot = QPointF(m1_r.right() + 9, m1_r.center().y())
-            m2_dot = QPointF(m2_r.right() + 9, m2_r.center().y())
-            m3_dot = QPointF(m3_r.right() + 9, m3_r.center().y())
-            arc_rect = QRectF(self.CANVAS_W - (268 + 260), 10, 260, 236)
-            arc_start, arc_span = -56 * 16, 112 * 16
+            m1_dot = QPointF(m1_r.right() + 10, m1_r.center().y())
+            m2_dot = QPointF(m2_r.right() + 10, m2_r.center().y())
+            m3_dot = QPointF(m3_r.right() + 10, m3_r.center().y())
+            arc_rect = QRectF(self.CANVAS_W - (284 + 146), 26, 146, 252)
+            arc_start, arc_span = -52 * 16, 104 * 16
         else:
-            m1_dot = QPointF(m1_r.left() - 9, m1_r.center().y())
-            m2_dot = QPointF(m2_r.left() - 9, m2_r.center().y())
-            m3_dot = QPointF(m3_r.left() - 9, m3_r.center().y())
-            arc_rect = QRectF(268, 10, 260, 236)
-            arc_start, arc_span = 124 * 16, 112 * 16
+            m1_dot = QPointF(m1_r.left() - 10, m1_r.center().y())
+            m2_dot = QPointF(m2_r.left() - 10, m2_r.center().y())
+            m3_dot = QPointF(m3_r.left() - 10, m3_r.center().y())
+            arc_rect = QRectF(284, 26, 146, 252)
+            arc_start, arc_span = 128 * 16, 104 * 16
 
-        # 3) 底部双拼控制底座（左右位置保持一致以维持肌肉记忆，整组居中于画布底部）
-        r_dock_l = QRectF(14, 258, 158, 38)
-        r_voice = QRectF(r_dock_l.left() + 4, r_dock_l.top() + 4, 110, 30)
-        r_lang = QRectF(r_dock_l.left() + 118, r_dock_l.top() + 4, 36, 30)
+        # 3) 底部双拼控制底座（46px 高，容纳 10.2–10.4pt Bold 宽字距文字）
+        r_dock_l = QRectF(16, 282, 184, 46)
+        r_voice = QRectF(r_dock_l.left() + 5, r_dock_l.top() + 5, 128, 36)
+        r_lang = QRectF(r_dock_l.right() - 45, r_dock_l.top() + 5, 40, 36)
 
-        r_dock_r = QRectF(182, 258, 208, 38)
+        r_dock_r = QRectF(208, 282, 236, 46)
         seg_w = r_dock_r.width() / 4.0
         r_lock = QRectF(r_dock_r.left(), r_dock_r.top(), seg_w, r_dock_r.height())
         r_settings = QRectF(r_dock_r.left() + seg_w, r_dock_r.top(), seg_w, r_dock_r.height())
@@ -480,8 +504,10 @@ class PetQuickMenu(QWidget):
         p.restore()
 
         # 2. 外轨主花瓣 #1：连续对话 + 内嵌「输入条 ↗」
+        fk = self._font_key
+        sk = self._scale_key
         r_chat = self._offset_for_state("chat", ly["chat"])
-        self._draw_soft_shadow(p, r_chat, 26, alpha=42 if is_dark else 24, dy=6.5, spread=9)
+        self._draw_soft_shadow(p, r_chat, 29, alpha=42 if is_dark else 24, dy=6.5, spread=9)
         hg = QLinearGradient(r_chat.left(), r_chat.top(), r_chat.right(), r_chat.bottom())
         c1 = QColor(pal["hero_c1"])
         c2 = QColor(pal["hero_c2"])
@@ -492,30 +518,30 @@ class PetQuickMenu(QWidget):
         hg.setColorAt(1.0, c2)
         p.setBrush(hg)
         p.setPen(QPen(QColor(255, 255, 255, 62), 1.0) if is_dark else Qt.PenStyle.NoPen)
-        p.drawRoundedRect(r_chat, 26, 26)
+        p.drawRoundedRect(r_chat, 29, 29)
 
         # 左侧微光星芒圆点
         p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor(255, 255, 255, 42))
-        p.drawEllipse(QPointF(r_chat.left() + 26, r_chat.center().y()), 12, 12)
-        p.setFont(_ui_font(8.8, QFont.Weight.Bold, "Segoe UI"))
+        p.setBrush(QColor(255, 255, 255, 44))
+        p.drawEllipse(QPointF(r_chat.left() + 28, r_chat.center().y()), 13, 13)
+        p.setFont(_ui_font(9.6, QFont.Weight.Bold, "Segoe UI"))
         p.setPen(QColor("#FFFFFF"))
-        p.drawText(QRectF(r_chat.left() + 14, r_chat.center().y() - 12, 24, 24), Qt.AlignmentFlag.AlignCenter, "✦")
+        p.drawText(QRectF(r_chat.left() + 15, r_chat.center().y() - 13, 26, 26), Qt.AlignmentFlag.AlignCenter, "✦")
 
-        p.setFont(_ui_font(11.3, QFont.Weight.Bold))
+        p.setFont(_ui_font(12.6, QFont.Weight.Bold, ls=1.4, font_key=fk, scale_key=sk))
         p.setPen(QColor("#FFFFFF"))
-        p.drawText(QPointF(r_chat.left() + 45, r_chat.center().y() + 4.8), "连续对话")
+        p.drawText(QPointF(r_chat.left() + 50, r_chat.center().y() + 5.2), "连续对话")
 
         # 内嵌二级胶囊「输入条 ↗」
         r_cb = ly["chat_bar"].translated(r_chat.left() - ly["chat"].left(), r_chat.top() - ly["chat"].top())
         p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor(255, 255, 255, 76 if self._hover_id == "chat_bar" else 44))
-        p.drawRoundedRect(r_cb, 13, 13)
-        p.setFont(_ui_font(8.2, QFont.Weight.DemiBold))
+        p.setBrush(QColor(255, 255, 255, 78 if self._hover_id == "chat_bar" else 48))
+        p.drawRoundedRect(r_cb, 15.5, 15.5)
+        p.setFont(_ui_font(10.0, QFont.Weight.Medium, ls=0.5, font_key=fk, scale_key=sk))
         p.setPen(QColor("#FFFFFF"))
         p.drawText(r_cb, Qt.AlignmentFlag.AlignCenter, "输入条 ↗")
 
-        # 3. 外轨 3 片柔和纤薄花瓣（记事日程 / 框选截图 / 专注计时）
+        # 3. 外轨 3 片柔和纤薄花瓣（记事日程 / 框选截图 / 专注计时 —— Bold 700 + 宽字距饱满清晰）
         notes_badge = f"待办 {self._pending_todos:02d}" if (self._pending_todos or 0) > 0 else "待办"
         timer_badge = self._timer_badge or "番茄"
         secondary_specs = [
@@ -526,7 +552,7 @@ class PetQuickMenu(QWidget):
         for rid, title, badge in secondary_specs:
             acc, pc1, pc2, pbd = pal["petals"][rid]
             r = self._offset_for_state(rid, ly[rid])
-            self._draw_soft_shadow(p, r, 23, alpha=34 if is_dark else 16, dy=5.5, spread=8)
+            self._draw_soft_shadow(p, r, 26, alpha=34 if is_dark else 16, dy=5.5, spread=8)
             g = QLinearGradient(r.left(), r.top(), r.right(), r.bottom())
             qc1, qc2 = QColor(pc1), QColor(pc2)
             if self._hover_id == rid:
@@ -535,32 +561,33 @@ class PetQuickMenu(QWidget):
             g.setColorAt(0.0, qc1)
             g.setColorAt(1.0, qc2)
             p.setBrush(g)
-            p.setPen(QPen(QColor(pbd), 1.1))
-            p.drawRoundedRect(r, 23, 23)
+            p.setPen(QPen(QColor(pbd), 1.15))
+            p.drawRoundedRect(r, 26, 26)
 
             # 左侧纤细竖向色条
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(QColor(acc))
-            p.drawRoundedRect(QRectF(r.left() + 18, r.center().y() - 9, 4, 18), 2, 2)
+            p.drawRoundedRect(QRectF(r.left() + 19, r.center().y() - 10, 4.2, 20), 2.1, 2.1)
 
-            p.setFont(_ui_font(10.5, QFont.Weight.Bold))
+            p.setFont(_ui_font(12.0, QFont.Weight.Bold, ls=1.4, font_key=fk, scale_key=sk))
             p.setPen(QColor(pal["text"]))
-            p.drawText(QPointF(r.left() + 31, r.center().y() + 4.5), title)
+            p.drawText(QPointF(r.left() + 33, r.center().y() + 5.2), title)
 
-            # 右侧轻盈柔色数据徽标
-            p.setFont(_ui_font(8.2, QFont.Weight.DemiBold, "Segoe UI"))
-            fm = QFontMetricsF(p.font())
-            bw = fm.horizontalAdvance(badge) + 16
-            br = QRectF(r.right() - 12 - bw, r.center().y() - 11, bw, 22)
+            # 右侧清晰柔色数据徽标
+            fb = _ui_font(9.8, QFont.Weight.Bold, ls=0.4, font_key=fk, scale_key=sk)
+            p.setFont(fb)
+            fm = QFontMetricsF(fb)
+            bw = fm.horizontalAdvance(badge) + 22
+            br = QRectF(r.right() - 13 - bw, r.center().y() - 13.5, bw, 27)
             bg_t = QColor(acc)
-            bg_t.setAlpha(46 if is_dark else 26)
+            bg_t.setAlpha(46 if is_dark else 30)
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(bg_t)
-            p.drawRoundedRect(br, 11, 11)
+            p.drawRoundedRect(br, 13.5, 13.5)
             p.setPen(QColor(acc))
             p.drawText(br, Qt.AlignmentFlag.AlignCenter, badge)
 
-        # 4. 内轨 3 颗卫星胶囊（纤细色条 + 粗体中文 + 英文/热键微标，告别单薄字感）
+        # 4. 内轨 3 颗卫星胶囊（饱满 Bold 700 中文 + 清晰 8.8pt 英文/热键微标）
         moon_specs = [
             ("campus", "校园网", "SNNU", ly["dots"][0]),
             ("status", "电脑状态", "SYSTEM", ly["dots"][1]),
@@ -569,43 +596,39 @@ class PetQuickMenu(QWidget):
         moon_accents = pal.get("moons", {})
         for rid, label, sub_tag, dot_pt in moon_specs:
             m_acc = moon_accents.get(rid, "#5B7CFA")
-            # 星轨节点圆珠
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(QColor(m_acc) if self._hover_id == rid else pal["node"])
-            p.drawEllipse(dot_pt, 3.8 if self._hover_id == rid else 3.2, 3.8 if self._hover_id == rid else 3.2)
+            p.drawEllipse(dot_pt, 4.0 if self._hover_id == rid else 3.5, 4.0 if self._hover_id == rid else 3.5)
 
             mr = self._offset_for_state(rid, ly[rid])
-            self._draw_soft_shadow(p, mr, 16, alpha=30 if is_dark else 15, dy=4.5, spread=6.5)
+            self._draw_soft_shadow(p, mr, 18, alpha=30 if is_dark else 15, dy=4.5, spread=6.5)
             p.setBrush(pal["pill_bg_hover"] if self._hover_id == rid else pal["pill_bg"])
             bd_col = QColor(m_acc)
-            bd_col.setAlpha(130 if self._hover_id == rid else 60)
+            bd_col.setAlpha(135 if self._hover_id == rid else 60)
             p.setPen(QPen(bd_col if self._hover_id == rid else pal["pill_border"], 1.05))
-            p.drawRoundedRect(mr, 16, 16)
+            p.drawRoundedRect(mr, 18, 18)
 
-            # 左侧呼应主瓣的纤细竖向色条
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(QColor(m_acc))
-            p.drawRoundedRect(QRectF(mr.left() + 11, mr.center().y() - 9, 3.4, 18), 1.7, 1.7)
+            p.drawRoundedRect(QRectF(mr.left() + 12, mr.center().y() - 10, 3.8, 20), 1.9, 1.9)
 
-            # 饱满粗体主标题 + 柔和英文/热键副标
-            p.setFont(_ui_font(9.5, QFont.Weight.Bold))
+            p.setFont(_ui_font(11.2, QFont.Weight.Bold, ls=1.2, font_key=fk, scale_key=sk))
             p.setPen(QColor(pal["text"]))
-            p.drawText(QPointF(mr.left() + 21, mr.top() + 18.5), label)
+            p.drawText(QPointF(mr.left() + 23, mr.top() + 23.0), label)
 
             sub_col = QColor(m_acc)
-            sub_col.setAlpha(215 if is_dark else 195)
-            p.setFont(_ui_font(6.8, QFont.Weight.Bold, "Segoe UI"))
+            sub_col.setAlpha(230 if is_dark else 220)
+            p.setFont(_ui_font(8.8, QFont.Weight.Bold, "Segoe UI", ls=1.0, scale_key=sk))
             p.setPen(sub_col)
-            p.drawText(QPointF(mr.left() + 21, mr.top() + 32.0), sub_tag)
+            p.drawText(QPointF(mr.left() + 23, mr.top() + 40.0), sub_tag)
 
         # 5. 底部双拼底座 · 左胶囊：语音开关 + 语种切换
         dl = ly["dock_l"]
-        self._draw_soft_shadow(p, dl, 19, alpha=34 if is_dark else 16, dy=5.0, spread=7)
+        self._draw_soft_shadow(p, dl, 23, alpha=34 if is_dark else 16, dy=5.0, spread=7)
         p.setBrush(pal["pill_bg"])
         p.setPen(QPen(pal["pill_border"], 1.0))
-        p.drawRoundedRect(dl, 19, 19)
+        p.drawRoundedRect(dl, 23, 23)
 
-        # 语音三态胶囊（已关 / 模型拉起中… / 已开）
         vr = ly["voice"]
         p.setPen(Qt.PenStyle.NoPen)
         if self._tts_loading:
@@ -613,12 +636,12 @@ class PetQuickMenu(QWidget):
             vg.setColorAt(0.0, QColor("#E08312" if self._hover_id == "voice" else "#D97706"))
             vg.setColorAt(1.0, QColor("#B45309"))
             p.setBrush(vg)
-            p.drawRoundedRect(vr, 15, 15)
+            p.drawRoundedRect(vr, 18, 18)
             p.setBrush(QColor("#FEF3C7"))
-            p.drawEllipse(QPointF(vr.left() + 13, vr.center().y()), 3.1, 3.1)
-            p.setFont(_ui_font(8.3, QFont.Weight.Bold))
+            p.drawEllipse(QPointF(vr.left() + 14, vr.center().y()), 3.4, 3.4)
+            p.setFont(_ui_font(9.8, QFont.Weight.Bold, ls=0.4, font_key=fk, scale_key=sk))
             p.setPen(QColor("#FFFBEB"))
-            p.drawText(QPointF(vr.left() + 22, vr.center().y() + 3.8), "模型拉起中…")
+            p.drawText(QPointF(vr.left() + 23, vr.center().y() + 4.3), "模型拉起中…")
         elif self._tts_enabled:
             vg = QLinearGradient(vr.left(), vr.top(), vr.right(), vr.bottom())
             vc1, vc2 = QColor(pal["voice_c1"]), QColor(pal["voice_c2"])
@@ -627,43 +650,42 @@ class PetQuickMenu(QWidget):
             vg.setColorAt(0.0, vc1)
             vg.setColorAt(1.0, vc2)
             p.setBrush(vg)
-            p.drawRoundedRect(vr, 15, 15)
+            p.drawRoundedRect(vr, 18, 18)
             p.setBrush(QColor("#A7F3D0"))
-            p.drawEllipse(QPointF(vr.left() + 15, vr.center().y()), 3.1, 3.1)
-            p.setFont(_ui_font(8.4, QFont.Weight.Bold))
+            p.drawEllipse(QPointF(vr.left() + 16, vr.center().y()), 3.5, 3.5)
+            p.setFont(_ui_font(10.2, QFont.Weight.Bold, ls=0.8, font_key=fk, scale_key=sk))
             p.setPen(QColor("#FFFFFF"))
-            p.drawText(QPointF(vr.left() + 25, vr.center().y() + 3.8), "语音 · 已开")
+            p.drawText(QPointF(vr.left() + 27, vr.center().y() + 4.5), "语音 · 已开")
         else:
-            off_bg = QColor(255, 255, 255, 22 if self._hover_id == "voice" else 14) if is_dark else QColor("#ECE7F0" if self._hover_id == "voice" else "#F4F0F7")
+            off_bg = QColor(255, 255, 255, 24 if self._hover_id == "voice" else 14) if is_dark else QColor("#ECE7F0" if self._hover_id == "voice" else "#F3EFF6")
             p.setBrush(off_bg)
-            p.drawRoundedRect(vr, 15, 15)
-            p.setBrush(QColor("#94A3B8" if is_dark else "#B7AEC2"))
-            p.drawEllipse(QPointF(vr.left() + 15, vr.center().y()), 3.1, 3.1)
-            p.setFont(_ui_font(8.4, QFont.Weight.DemiBold))
+            p.drawRoundedRect(vr, 18, 18)
+            p.setBrush(QColor("#94A3B8" if is_dark else "#9E95AB"))
+            p.drawEllipse(QPointF(vr.left() + 16, vr.center().y()), 3.5, 3.5)
+            p.setFont(_ui_font(10.2, QFont.Weight.Bold, ls=0.8, font_key=fk, scale_key=sk))
             p.setPen(QColor(pal["text_sub"]))
-            p.drawText(QPointF(vr.left() + 25, vr.center().y() + 3.8), "语音 · 已关")
+            p.drawText(QPointF(vr.left() + 27, vr.center().y() + 4.5), "语音 · 已关")
 
-        # 语种小圆胶囊（中 / 日 / EN）
         lr = ly["lang"]
         lang_key = normalize_tts_language(self._tts_lang)
         lang_badge = TTS_LANG_BADGES.get(lang_key, "中")
         p.setPen(Qt.PenStyle.NoPen)
         if is_dark:
-            lbg = QColor(129, 140, 248, 72 if self._hover_id == "lang" else 46)
+            lbg = QColor(129, 140, 248, 74 if self._hover_id == "lang" else 48)
         else:
             lbg = QColor(pal["lang_bg"]).darker(104 if self._hover_id == "lang" else 100)
         p.setBrush(lbg)
-        p.drawRoundedRect(lr, 15, 15)
-        p.setFont(_ui_font(8.5, QFont.Weight.Bold))
+        p.drawRoundedRect(lr, 18, 18)
+        p.setFont(_ui_font(10.2, QFont.Weight.Bold, "Segoe UI" if lang_badge == "EN" else "", ls=0.4, font_key=fk, scale_key=sk))
         p.setPen(QColor(pal["lang_fg"]))
         p.drawText(lr, Qt.AlignmentFlag.AlignCenter, lang_badge)
 
         # 6. 底部双拼底座 · 右胶囊：自由/已锁 · 设置 · 隐藏 · 退出
         dr = ly["dock_r"]
-        self._draw_soft_shadow(p, dr, 19, alpha=32 if is_dark else 15, dy=5.0, spread=7)
+        self._draw_soft_shadow(p, dr, 23, alpha=32 if is_dark else 15, dy=5.0, spread=7)
         p.setBrush(pal["pill_bg"])
         p.setPen(QPen(pal["pill_border"], 1.0))
-        p.drawRoundedRect(dr, 19, 19)
+        p.drawRoundedRect(dr, 23, 23)
 
         right_items = [
             ("lock", "已锁" if self._locked else "自由", pal["lang_fg"] if self._locked else pal["text_sub"]),
@@ -675,17 +697,17 @@ class PetQuickMenu(QWidget):
             seg = ly[rid]
             if self._hover_id == rid:
                 p.setPen(Qt.PenStyle.NoPen)
-                hb = QColor(255, 255, 255, 20) if is_dark else QColor(148, 132, 168, 24)
+                hb = QColor(255, 255, 255, 22) if is_dark else QColor(148, 132, 168, 26)
                 if rid == "quit":
-                    hb = QColor(239, 68, 68, 34 if is_dark else 24)
+                    hb = QColor(239, 68, 68, 36 if is_dark else 26)
                 p.setBrush(hb)
-                p.drawRoundedRect(seg.adjusted(3, 4, -3, -4), 14, 14)
-            p.setFont(_ui_font(8.8, QFont.Weight.DemiBold))
+                p.drawRoundedRect(seg.adjusted(3, 5, -3, -5), 16, 16)
+            p.setFont(_ui_font(10.4, QFont.Weight.Bold, ls=0.9, font_key=fk, scale_key=sk))
             p.setPen(QColor(color_hex))
             p.drawText(seg, Qt.AlignmentFlag.AlignCenter, label)
             if idx < 3:
                 p.setPen(QColor(pal["dot_sep"]))
-                p.drawText(QPointF(seg.right() - 2, dr.center().y() + 3.5), "·")
+                p.drawText(QPointF(seg.right() - 2, dr.center().y() + 4.2), "·")
 
         p.end()
 

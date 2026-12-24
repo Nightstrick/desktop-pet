@@ -29,13 +29,21 @@ from PySide6.QtWidgets import (
 from pet.core.logging import log_swallowed
 from pet.core.state_machine import STATE_META, parse_pet_state
 from pet.paths import UI_ASSETS
+from pet.ui.avatar_utils import has_custom_avatar, load_mashiro_avatar
 from pet.ui.icons import make_icon
 from pet.ui.path_links import (
     format_bilingual_plain,
     open_path_in_explorer,
     render_bilingual_html,
 )
-from pet.ui.theme import get_theme
+from pet.ui.theme import (
+    get_theme,
+    make_ui_font,
+    normalize_ui_font_key,
+    normalize_ui_font_scale,
+    resolve_ui_font_family,
+    ui_font_scale_factor,
+)
 
 
 CHAT_QUICK_CHIPS = [
@@ -115,15 +123,15 @@ class _ChatBannerHeader(QWidget):
         root.setContentsMargins(14, 10, 12, 10)
         root.setSpacing(10)
 
-        avatar_pm = self.assets.get_preview_pixmap("idle", size=50, dpr=2.0) if self.assets else None
+        avatar_pm = load_mashiro_avatar(self.assets, size=48, dpr=2.0, emotion="idle")
         self.avatar = _CircleAvatar(avatar_pm, "#EEF2FF", "#C8D3F5", size=48, parent=self)
 
         title_col = QVBoxLayout()
         title_col.setSpacing(2)
         self.lbl_name = QLabel(self._pet_name, self)
-        self.lbl_name.setFont(QFont("Microsoft YaHei", 12, QFont.Weight.Bold))
+        self.lbl_name.setFont(make_ui_font(12.2, bold=True, ls=0.6))
         self.lbl_status = QLabel(self._status_text, self)
-        self.lbl_status.setFont(QFont("Microsoft YaHei", 8.5))
+        self.lbl_status.setFont(make_ui_font(9.2, bold=False, ls=0.3))
         title_col.addStretch(1)
         title_col.addWidget(self.lbl_name)
         title_col.addWidget(self.lbl_status)
@@ -187,10 +195,13 @@ class _ChatBannerHeader(QWidget):
         self.lbl_status.setText(self._status_text)
 
     def set_emotion_avatar(self, emotion: str):
-        if self.assets is None:
-            return
         st = parse_pet_state(emotion, parse_pet_state("idle"))
-        pm = self.assets.get_preview_pixmap(st.value, size=50, dpr=2.0)
+        pm = load_mashiro_avatar(self.assets, size=48, dpr=2.0, emotion=st.value, prefer_custom=True)
+        if pm is not None:
+            self.avatar.set_appearance(pm, "#EEF2FF", "#D8C6B8")
+
+    def refresh_avatar(self):
+        pm = load_mashiro_avatar(self.assets, size=48, dpr=2.0, emotion="idle", prefer_custom=True)
         if pm is not None:
             self.avatar.set_appearance(pm, "#EEF2FF", "#D8C6B8")
 
@@ -337,7 +348,7 @@ class _AutoGrowTextEdit(QPlainTextEdit):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setFont(QFont("Microsoft YaHei", 10))
+        self.setFont(make_ui_font(10.4, bold=False, ls=0.3))
         self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setFixedHeight(36)
@@ -383,6 +394,8 @@ class ChatWindow(QWidget):
         self.assets = asset_manager
         self._theme_name = "snow_blue"
         self._theme = get_theme("snow_blue")
+        self._font_key = "noto_sans"
+        self._scale_key = "normal"
         self._pet_name = "真白"
         self._always_on_top = True
         self._busy = False
@@ -452,10 +465,10 @@ class ChatWindow(QWidget):
         cf_lay.setContentsMargins(12, 9, 12, 9)
         cf_lay.setSpacing(6)
         self.lbl_confirm_title = QLabel("敏感操作确认", self.confirm_bar)
-        self.lbl_confirm_title.setFont(QFont("Microsoft YaHei", 9.5, QFont.Weight.Bold))
+        self.lbl_confirm_title.setFont(make_ui_font(10.2, bold=True, ls=0.4))
         self.lbl_confirm_body = QLabel("", self.confirm_bar)
         self.lbl_confirm_body.setWordWrap(True)
-        self.lbl_confirm_body.setFont(QFont("Microsoft YaHei", 9.5))
+        self.lbl_confirm_body.setFont(make_ui_font(10.0, bold=False, ls=0.3))
         cf_btns = QHBoxLayout()
         cf_btns.setSpacing(8)
         cf_btns.addStretch(1)
@@ -508,7 +521,7 @@ class ChatWindow(QWidget):
         self.btn_send = QPushButton(" 发送", self.composer_box)
         self.btn_send.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_send.setFixedSize(68, 32)
-        self.btn_send.setFont(QFont("Microsoft YaHei", 9.5, QFont.Weight.Bold))
+        self.btn_send.setFont(make_ui_font(10.0, bold=True, ls=0.5))
         self.btn_send.clicked.connect(self._on_send_clicked)
 
         cp_lay.addWidget(self.editor, 1)
@@ -518,7 +531,7 @@ class ChatWindow(QWidget):
         meta_row = QHBoxLayout()
         meta_row.setContentsMargins(2, 0, 0, 0)
         self.lbl_hint = QLabel("Esc 收起 · Ctrl+Shift+M 精简为输入条", self.footer)
-        self.lbl_hint.setFont(QFont("Microsoft YaHei", 8))
+        self.lbl_hint.setFont(make_ui_font(8.8, bold=False, ls=0.25))
         self.size_grip = QSizeGrip(self.footer)
         self.size_grip.setFixedSize(14, 14)
         meta_row.addWidget(self.lbl_hint, 1)
@@ -564,6 +577,19 @@ class ChatWindow(QWidget):
             self.header.set_pinned(val)
             self._apply_window_flags()
 
+    def set_typography(self, font_key: str = "noto_sans", scale_key: str = "normal"):
+        self._font_key = normalize_ui_font_key(font_key)
+        self._scale_key = normalize_ui_font_scale(scale_key)
+        fk, sk = self._font_key, self._scale_key
+        self.header.lbl_name.setFont(make_ui_font(12.2, bold=True, ls=0.6, font_key=fk, scale_key=sk))
+        self.header.lbl_status.setFont(make_ui_font(9.2, bold=False, ls=0.3, font_key=fk, scale_key=sk))
+        self.lbl_confirm_title.setFont(make_ui_font(10.2, bold=True, ls=0.4, font_key=fk, scale_key=sk))
+        self.lbl_confirm_body.setFont(make_ui_font(10.0, bold=False, ls=0.3, font_key=fk, scale_key=sk))
+        self.editor.setFont(make_ui_font(10.4, bold=False, ls=0.3, font_key=fk, scale_key=sk))
+        self.btn_send.setFont(make_ui_font(10.0, bold=True, ls=0.5, font_key=fk, scale_key=sk))
+        self.lbl_hint.setFont(make_ui_font(8.8, bold=False, ls=0.25, font_key=fk, scale_key=sk))
+        self.set_theme(self._theme_name)
+
     def set_theme(self, theme_name: str):
         self._theme_name = str(theme_name or "snow_blue")
         self._theme = get_theme(self._theme_name)
@@ -602,9 +628,11 @@ class ChatWindow(QWidget):
             f"QFrame#ChatFooter {{ background-color: {t['card']}; border-top: 1px solid {t['border']};"
             f" border-bottom-left-radius: 14px; border-bottom-right-radius: 14px; }}"
         )
+        fam = resolve_ui_font_family(self._font_key)
+        pt_chip = round(9.2 * ui_font_scale_factor(self._scale_key), 2)
         chip_qss = (
             f"QPushButton {{ background: {t['card_alt']}; color: {t['text']}; border: 1px solid {t['border']};"
-            f" border-radius: 12px; padding: 0 9px; font-family: 'Microsoft YaHei'; font-size: 8.5pt; }}"
+            f" border-radius: 12px; padding: 0 9px; font-family: '{fam}'; font-size: {pt_chip}pt; }}"
             f"QPushButton:hover {{ border-color: {t['accent']}; color: {t['accent']}; }}"
         )
         for cb in self._chip_buttons:
@@ -631,6 +659,10 @@ class ChatWindow(QWidget):
         self._pet_name = str(name or "真白").strip() or "真白"
         self.header.set_pet_name(self._pet_name)
         self.editor.setPlaceholderText(f"和{self._pet_name}继续聊聊…（Enter 发送，Shift+Enter 换行）")
+
+    def refresh_avatar(self):
+        self.header.refresh_avatar()
+        self._rebuild_messages(force=True)
 
     def set_tts_state(self, enabled: bool, speaking: bool = False, loading: bool = False):
         self.header.set_tts_state(enabled, speaking, loading)
@@ -823,7 +855,10 @@ class ChatWindow(QWidget):
 
         emo = str(item.get("emotion") or "speaking")
         st = parse_pet_state(emo, parse_pet_state("speaking"))
-        pm = self.assets.get_preview_pixmap(st.value, size=30, dpr=2.0) if self.assets else None
+        if has_custom_avatar():
+            pm = load_mashiro_avatar(self.assets, size=30, dpr=2.0, emotion=st.value, prefer_custom=True)
+        else:
+            pm = self.assets.get_preview_pixmap(st.value, size=30, dpr=2.0) if self.assets else None
         av = _CircleAvatar(pm, t["accent_soft"], t["border"], size=30, parent=row)
         hl.addWidget(av, 0, Qt.AlignmentFlag.AlignTop)
 
@@ -846,7 +881,7 @@ class ChatWindow(QWidget):
         spoken_lang = str(item.get("spoken_lang", ""))
         zh_text = str(item.get("zh_text", ""))
         lbl = QLabel(card)
-        lbl.setFont(QFont("Microsoft YaHei", 9.8))
+        lbl.setFont(make_ui_font(10.2, bold=False, ls=0.3, font_key=self._font_key, scale_key=self._scale_key))
         lbl.setWordWrap(True)
         lbl.setTextFormat(Qt.TextFormat.RichText)
         lbl.setOpenExternalLinks(False)
@@ -879,7 +914,7 @@ class ChatWindow(QWidget):
         tm = str(item.get("time", ""))
         meta_txt = " · ".join(x for x in (st_label, tm) if x)
         m_lbl = QLabel(meta_txt, row)
-        m_lbl.setFont(QFont("Microsoft YaHei", 8))
+        m_lbl.setFont(make_ui_font(8.6, bold=False, ls=0.25, font_key=self._font_key, scale_key=self._scale_key))
         m_lbl.setStyleSheet(f"color: {t['text_muted']}; background: transparent;")
         btn_cp = QPushButton("", row)
         btn_cp.setFixedSize(18, 18)
@@ -921,7 +956,7 @@ class ChatWindow(QWidget):
 
         raw_text = str(item.get("text", ""))
         lbl = QLabel(card)
-        lbl.setFont(QFont("Microsoft YaHei", 9.8))
+        lbl.setFont(make_ui_font(10.2, bold=False, ls=0.3, font_key=self._font_key, scale_key=self._scale_key))
         lbl.setWordWrap(True)
         lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         lbl.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
@@ -933,7 +968,7 @@ class ChatWindow(QWidget):
         tm = str(item.get("time", ""))
         if tm:
             t_lbl = QLabel(f"你 · {tm}", row)
-            t_lbl.setFont(QFont("Microsoft YaHei", 8))
+            t_lbl.setFont(make_ui_font(8.6, bold=False, ls=0.25, font_key=self._font_key, scale_key=self._scale_key))
             t_lbl.setAlignment(Qt.AlignmentFlag.AlignRight)
             t_lbl.setStyleSheet(f"color: {t['text_muted']}; background: transparent;")
             col.addWidget(t_lbl)
@@ -947,7 +982,10 @@ class ChatWindow(QWidget):
         hl = QHBoxLayout(row)
         hl.setContentsMargins(0, 0, 32, 0)
         hl.setSpacing(8)
-        pm = self.assets.get_preview_pixmap("thinking", size=30, dpr=2.0) if self.assets else None
+        if has_custom_avatar():
+            pm = load_mashiro_avatar(self.assets, size=30, dpr=2.0, emotion="thinking", prefer_custom=True)
+        else:
+            pm = self.assets.get_preview_pixmap("thinking", size=30, dpr=2.0) if self.assets else None
         av = _CircleAvatar(pm, t["accent_soft"], t["border"], size=30, parent=row)
         hl.addWidget(av, 0, Qt.AlignmentFlag.AlignTop)
 
@@ -960,7 +998,7 @@ class ChatWindow(QWidget):
         cl.setContentsMargins(10, 7, 12, 7)
         dots = "." * (self._dot_phase + 1)
         self._busy_label = QLabel(f"{self._pet_name}正在窗边思考中{dots}", card)
-        self._busy_label.setFont(QFont("Microsoft YaHei", 9.5))
+        self._busy_label.setFont(make_ui_font(9.8, bold=False, ls=0.3, font_key=self._font_key, scale_key=self._scale_key))
         self._busy_label.setStyleSheet(f"color: {t['text_muted']}; background: transparent;")
         cl.addWidget(self._busy_label)
         hl.addWidget(card)
@@ -1001,14 +1039,14 @@ class ChatWindow(QWidget):
             wl.setContentsMargins(16, 16, 16, 16)
             wl.setSpacing(6)
             w_title = QLabel(f"{self._pet_name}在窗边等你呢~", welcome)
-            w_title.setFont(QFont("Microsoft YaHei", 11, QFont.Weight.Bold))
+            w_title.setFont(make_ui_font(11.4, bold=True, ls=0.45, font_key=self._font_key, scale_key=self._scale_key))
             w_title.setStyleSheet(f"color: {t['text']}; background: transparent;")
             w_desc = QLabel(
                 "这里可以连续多轮聊天、安排日程提醒、搜索桌面文件或操控电脑；发送后窗口会保持开启方便追问。",
                 welcome,
             )
             w_desc.setWordWrap(True)
-            w_desc.setFont(QFont("Microsoft YaHei", 9.5))
+            w_desc.setFont(make_ui_font(9.8, bold=False, ls=0.3, font_key=self._font_key, scale_key=self._scale_key))
             w_desc.setStyleSheet(f"color: {t['text_muted']}; background: transparent;")
             wl.addWidget(w_title)
             wl.addWidget(w_desc)

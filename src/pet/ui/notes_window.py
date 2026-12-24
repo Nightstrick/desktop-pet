@@ -33,7 +33,13 @@ from pet.ui.note_editor import (
     NoteItemCard,
     format_friendly_remind,
 )
-from pet.ui.theme import SegmentedControl, get_theme
+from pet.ui.theme import (
+    SegmentedControl,
+    get_theme,
+    make_ui_font,
+    normalize_ui_font_key,
+    normalize_ui_font_scale,
+)
 
 
 _WEEKDAY_CN = ("星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日")
@@ -85,6 +91,8 @@ class NotesWindow(QWidget):
         self.config = config
         self._theme_name = "snow_blue"
         self._theme = get_theme("snow_blue")
+        self._font_key = "noto_sans"
+        self._scale_key = "normal"
         self._always_on_top = False
         self._active_bucket = "pending"  # pending / today / scheduled / note / done / tag:<name>
         self._descending = bool(config.get("notes_sort_desc", True)) if config and hasattr(config, "get") else True
@@ -126,9 +134,9 @@ class NotesWindow(QWidget):
         title_col = QVBoxLayout()
         title_col.setSpacing(1)
         self.lbl_title = QLabel("记事与日程", self.header)
-        self.lbl_title.setFont(QFont("Microsoft YaHei", 12, QFont.Weight.Bold))
+        self.lbl_title.setFont(make_ui_font(12.2, bold=True, ls=0.5))
         self.lbl_subtitle = QLabel("", self.header)
-        self.lbl_subtitle.setFont(QFont("Microsoft YaHei", 8.5))
+        self.lbl_subtitle.setFont(make_ui_font(9.2, bold=False, ls=0.3))
         title_col.addWidget(self.lbl_title)
         title_col.addWidget(self.lbl_subtitle)
 
@@ -173,7 +181,7 @@ class NotesWindow(QWidget):
         in_row.setSpacing(8)
         self.lbl_plus_icon = QLabel(self.capture_card)
         self.ed_quick = QLineEdit(self.capture_card)
-        self.ed_quick.setFont(QFont("Microsoft YaHei", 10.5))
+        self.ed_quick.setFont(make_ui_font(10.6, bold=False, ls=0.3))
         self.ed_quick.setPlaceholderText("记一件事… 例如「明天9点半交报告 #学习」或「每天8点背单词」，回车即记")
         self.ed_quick.textChanged.connect(self._on_quick_text_changed)
         self.ed_quick.returnPressed.connect(self._submit_quick_capture)
@@ -181,7 +189,7 @@ class NotesWindow(QWidget):
         self.btn_quick_add = QPushButton("添加", self.capture_card)
         self.btn_quick_add.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_quick_add.setFixedSize(58, 30)
-        self.btn_quick_add.setFont(QFont("Microsoft YaHei", 9.5, QFont.Weight.Bold))
+        self.btn_quick_add.setFont(make_ui_font(10.0, bold=True, ls=0.5))
         self.btn_quick_add.clicked.connect(self._submit_quick_capture)
 
         in_row.addWidget(self.lbl_plus_icon)
@@ -195,7 +203,7 @@ class NotesWindow(QWidget):
         chip_row.setSpacing(6)
 
         self.lbl_preview_chip = QLabel("", self.capture_card)
-        self.lbl_preview_chip.setFont(QFont("Microsoft YaHei", 8.5))
+        self.lbl_preview_chip.setFont(make_ui_font(9.0, bold=False, ls=0.25))
         self.lbl_preview_chip.hide()
 
         self._quick_attach_btns: list[tuple[str, QPushButton]] = []
@@ -244,7 +252,7 @@ class NotesWindow(QWidget):
         fl.setSpacing(8)
 
         self.lbl_timer_status = QLabel("", self.footer)
-        self.lbl_timer_status.setFont(QFont("Microsoft YaHei", 8.8))
+        self.lbl_timer_status.setFont(make_ui_font(9.2, bold=False, ls=0.25))
         self.btn_pomo = QPushButton("专注计时", self.footer)
         self.btn_pomo.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_pomo.setFixedHeight(24)
@@ -306,7 +314,7 @@ class NotesWindow(QWidget):
         bar = QHBoxLayout()
         bar.setSpacing(8)
         self.lbl_bucket_title = QLabel("全部未完成", page)
-        self.lbl_bucket_title.setFont(QFont("Microsoft YaHei", 11, QFont.Weight.Bold))
+        self.lbl_bucket_title.setFont(make_ui_font(11.4, bold=True, ls=0.45))
 
         self.ed_search = QLineEdit(page)
         self.ed_search.setFixedWidth(168)
@@ -369,9 +377,9 @@ class NotesWindow(QWidget):
         dp_lay.setSpacing(8)
 
         self.lbl_day_title = QLabel("", self.day_pane)
-        self.lbl_day_title.setFont(QFont("Microsoft YaHei", 14, QFont.Weight.Bold))
+        self.lbl_day_title.setFont(make_ui_font(14.0, bold=True, ls=0.5))
         self.lbl_day_sub = QLabel("", self.day_pane)
-        self.lbl_day_sub.setFont(QFont("Microsoft YaHei", 9))
+        self.lbl_day_sub.setFont(make_ui_font(9.5, bold=False, ls=0.3))
         dp_lay.addWidget(self.lbl_day_title)
         dp_lay.addWidget(self.lbl_day_sub)
 
@@ -451,6 +459,24 @@ class NotesWindow(QWidget):
         bus.off(EVENT_NOTES_UPDATED, self._bus_handler)
         super().closeEvent(event)
 
+    def set_typography(self, font_key: str = "noto_sans", scale_key: str = "normal"):
+        self._font_key = normalize_ui_font_key(font_key)
+        self._scale_key = normalize_ui_font_scale(scale_key)
+        fk, sk = self._font_key, self._scale_key
+        self.lbl_title.setFont(make_ui_font(12.2, bold=True, ls=0.5, font_key=fk, scale_key=sk))
+        self.lbl_subtitle.setFont(make_ui_font(9.2, bold=False, ls=0.3, font_key=fk, scale_key=sk))
+        self.ed_quick.setFont(make_ui_font(10.6, bold=False, ls=0.3, font_key=fk, scale_key=sk))
+        self.btn_quick_add.setFont(make_ui_font(10.0, bold=True, ls=0.5, font_key=fk, scale_key=sk))
+        self.lbl_preview_chip.setFont(make_ui_font(9.0, bold=False, ls=0.25, font_key=fk, scale_key=sk))
+        self.lbl_timer_status.setFont(make_ui_font(9.2, bold=False, ls=0.25, font_key=fk, scale_key=sk))
+        self.lbl_bucket_title.setFont(make_ui_font(11.4, bold=True, ls=0.45, font_key=fk, scale_key=sk))
+        self.lbl_day_title.setFont(make_ui_font(14.0, bold=True, ls=0.5, font_key=fk, scale_key=sk))
+        self.lbl_day_sub.setFont(make_ui_font(9.5, bold=False, ls=0.3, font_key=fk, scale_key=sk))
+        self.seg_view.apply_theme(self._theme, font_key=fk, scale_key=sk)
+        self.calendar.apply_typography(fk, sk)
+        self.refresh_all()
+        self.update()
+
     # ---------- 主题样式 ----------
     def set_theme(self, theme_name: str):
         self._theme_name = str(theme_name or "snow_blue")
@@ -467,7 +493,7 @@ class NotesWindow(QWidget):
         self.lbl_head_icon.setPixmap(make_icon("calendar", t["accent"], 19).pixmap(19, 19))
         self.lbl_title.setStyleSheet(f"color: {t['text']}; background: transparent;")
         self.lbl_subtitle.setStyleSheet(f"color: {t['text_muted']}; background: transparent;")
-        self.seg_view.apply_theme(t)
+        self.seg_view.apply_theme(t, font_key=self._font_key, scale_key=self._scale_key)
         self._style_header_buttons()
 
         self.findChild(QWidget, "QuickCaptureWrap").setStyleSheet(f"QWidget#QuickCaptureWrap {{ background: {t['bg']}; }}")
@@ -736,10 +762,10 @@ class NotesWindow(QWidget):
             ic.setPixmap(make_icon(icon_name, sb_active_text if active else sb_muted, 14).pixmap(14, 14))
             ic.setStyleSheet("background: transparent;")
             lbl = QLabel(label, btn)
-            lbl.setFont(QFont("Microsoft YaHei", 9.5, QFont.Weight.Bold if active else QFont.Weight.Normal))
+            lbl.setFont(make_ui_font(10.0, bold=active, ls=0.35, font_key=self._font_key, scale_key=self._scale_key))
             lbl.setStyleSheet(f"color: {sb_active_text if active else sb_text}; background: transparent;")
             cnt_lbl = QLabel(str(num) if num > 0 else "", btn)
-            cnt_lbl.setFont(QFont("Microsoft YaHei", 8.5))
+            cnt_lbl.setFont(make_ui_font(9.0, bold=False, ls=0.25, font_key=self._font_key, scale_key=self._scale_key))
             cnt_lbl.setStyleSheet(f"color: {sb_active_text if active else sb_muted}; background: transparent;")
             hl.addWidget(ic)
             hl.addWidget(lbl, 1)
@@ -770,7 +796,7 @@ class NotesWindow(QWidget):
             self.rail_lay.addWidget(div)
 
             lbl_t = QLabel("标签", self.rail)
-            lbl_t.setFont(QFont("Microsoft YaHei", 8.5, QFont.Weight.Bold))
+            lbl_t.setFont(make_ui_font(9.0, bold=True, ls=0.35, font_key=self._font_key, scale_key=self._scale_key))
             lbl_t.setStyleSheet(f"color: {sb_muted}; padding: 2px 8px; background: transparent;")
             self.rail_lay.addWidget(lbl_t)
 
@@ -886,7 +912,7 @@ class NotesWindow(QWidget):
             done = bool(it.get("done"))
             pill_txt = "已完成" if done else format_repeat_label(str(it.get("repeat") or "once"))
             lbl_pill = QLabel(pill_txt, ev)
-            lbl_pill.setFont(QFont("Microsoft YaHei", 8))
+            lbl_pill.setFont(make_ui_font(8.8, bold=False, ls=0.25, font_key=self._font_key, scale_key=self._scale_key))
             p_bg = t["card_alt"] if done else t["accent_soft"]
             p_fg = t["text_muted"] if done else t["accent"]
             lbl_pill.setStyleSheet(f"background: {p_bg}; color: {p_fg}; border-radius: 9px; padding: 2px 8px;")
@@ -897,7 +923,7 @@ class NotesWindow(QWidget):
 
             title = QLabel(str(it.get("content", "")), ev)
             title.setWordWrap(True)
-            title.setFont(QFont("Microsoft YaHei", 10))
+            title.setFont(make_ui_font(10.4, bold=False, ls=0.3, font_key=self._font_key, scale_key=self._scale_key))
             if done:
                 title.setStyleSheet(f"color: {t['text_muted']}; text-decoration: line-through; background: transparent;")
             else:
