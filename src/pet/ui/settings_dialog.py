@@ -407,7 +407,7 @@ class _NavItemButton(QFrame):
         lay.addWidget(self._ic)
         lay.addWidget(self._title, 1)
 
-    def set_active(self, active: bool, theme: dict, font_key: str = "noto_sans", scale_key: str = "normal"):
+    def set_active(self, active: bool, theme: dict, font_key: str = "wenkai", scale_key: str = "normal"):
         self._active = bool(active)
         self.apply_theme(theme, font_key=font_key, scale_key=scale_key)
 
@@ -424,28 +424,18 @@ class _NavItemButton(QFrame):
         sb_hover_bg = t.get("sidebar_hover_bg", t["card_alt"])
         sb_active_text = t.get("sidebar_active_text", t["accent"])
 
-        fam = resolve_ui_font_family(self._font_key)
-        fac = ui_font_scale_factor(self._scale_key)
-        base_w = 500 if "Noto" in fam else 400
-        pt_act = round(11.8 * fac, 2)
-        pt_nor = round(11.6 * fac, 2)
-
         if self._active:
             bg = sb_active_bg
             fg = sb_active_text
             self._bar.setStyleSheet(f"background-color: {sb_active_text}; border-radius: 2px;")
-            self._title.setFont(make_ui_font(11.8, bold=True, ls=0.65, font_key=self._font_key, scale_key=self._scale_key))
-            self._title.setStyleSheet(
-                f"color: {fg}; font-family: '{fam}'; font-size: {pt_act}pt; font-weight: 700; background: transparent;"
-            )
+            self._title.setFont(make_ui_font(11.8, bold=True, ls=0.0, font_key=self._font_key, scale_key=self._scale_key))
+            self._title.setStyleSheet(f"color: {fg}; background: transparent;")
         else:
             bg = sb_hover_bg if self._hovered else "transparent"
             fg = sb_text if self._hovered else sb_muted
             self._bar.setStyleSheet("background: transparent;")
-            self._title.setFont(make_ui_font(11.6, bold=False, ls=0.55, font_key=self._font_key, scale_key=self._scale_key))
-            self._title.setStyleSheet(
-                f"color: {fg}; font-family: '{fam}'; font-size: {pt_nor}pt; font-weight: {base_w}; background: transparent;"
-            )
+            self._title.setFont(make_ui_font(11.6, bold=False, ls=0.0, font_key=self._font_key, scale_key=self._scale_key))
+            self._title.setStyleSheet(f"color: {fg}; background: transparent;")
 
         self.setStyleSheet(f"QFrame#NavItem {{ background-color: {bg}; border-radius: 10px; border: none; }}")
         self._ic.setPixmap(make_icon(self.icon_name, fg, 15).pixmap(15, 15))
@@ -484,7 +474,7 @@ class _ThemePreviewCard(QFrame):
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFixedHeight(134)
 
-    def set_selected(self, selected: bool, host_theme: dict, font_key: str = "noto_sans", scale_key: str = "normal"):
+    def set_selected(self, selected: bool, host_theme: dict, font_key: str = "wenkai", scale_key: str = "normal"):
         self._selected = bool(selected)
         self._host_theme = host_theme
         self._font_key = normalize_ui_font_key(font_key)
@@ -585,7 +575,7 @@ class _ActionCard(QFrame):
 
         self.apply_theme(self._theme)
 
-    def set_selected(self, selected: bool, theme: dict, font_key: str = "noto_sans", scale_key: str = "normal"):
+    def set_selected(self, selected: bool, theme: dict, font_key: str = "wenkai", scale_key: str = "normal"):
         self._selected = bool(selected)
         self.apply_theme(theme, font_key=font_key, scale_key=scale_key)
 
@@ -595,28 +585,23 @@ class _ActionCard(QFrame):
             self._font_key = normalize_ui_font_key(font_key)
         if scale_key is not None:
             self._scale_key = normalize_ui_font_scale(scale_key)
-        fam = resolve_ui_font_family(self._font_key)
-        fac = ui_font_scale_factor(self._scale_key)
-        base_w = 500 if "Noto" in fam else 400
-        pt_t = round(10.8 * fac, 2)
-        pt_b = round(9.6 * fac, 2)
 
         bar_c = _CAT_BAR_COLORS.get(self.category, t["accent"])
-        self._title.setFont(make_ui_font(10.8, bold=self._selected, ls=0.4, font_key=self._font_key, scale_key=self._scale_key))
-        self._badge.setFont(make_ui_font(9.6, bold=self._selected, ls=0.25, font_key=self._font_key, scale_key=self._scale_key))
+        self._title.setFont(make_ui_font(10.8, bold=self._selected, ls=0.0, font_key=self._font_key, scale_key=self._scale_key))
+        self._badge.setFont(make_ui_font(9.6, bold=self._selected, ls=0.0, font_key=self._font_key, scale_key=self._scale_key))
         if self._selected:
             self._badge.setText("演出中")
             self._bar.setStyleSheet("background-color: #FFE5B8; border-radius: 2px;")
-            self._title.setStyleSheet(f"color: #FFFFFF; font-family: '{fam}'; font-size: {pt_t}pt; font-weight: 700; background: transparent;")
-            self._badge.setStyleSheet(f"color: #DCE5FF; font-family: '{fam}'; font-size: {pt_b}pt; font-weight: 700; background: transparent;")
+            self._title.setStyleSheet("color: #FFFFFF; background: transparent;")
+            self._badge.setStyleSheet("color: #DCE5FF; background: transparent;")
             self.setStyleSheet(
                 f"QFrame#ActionMatrixCell {{ background-color: {t['accent']}; border: 1px solid {t['accent']}; border-radius: 10px; }}"
             )
         else:
             self._badge.setText("循环" if self._loop else "单次")
             self._bar.setStyleSheet(f"background-color: {bar_c}; border-radius: 2px;")
-            self._title.setStyleSheet(f"color: {t['text']}; font-family: '{fam}'; font-size: {pt_t}pt; font-weight: {base_w}; background: transparent;")
-            self._badge.setStyleSheet(f"color: {t['text_muted']}; font-family: '{fam}'; font-size: {pt_b}pt; font-weight: {base_w}; background: transparent;")
+            self._title.setStyleSheet(f"color: {t['text']}; background: transparent;")
+            self._badge.setStyleSheet(f"color: {t['text_muted']}; background: transparent;")
             self.setStyleSheet(
                 f"QFrame#ActionMatrixCell {{ background-color: {t['bg']}; border: 1px solid {t['border']}; border-radius: 10px; }}"
                 f"QFrame#ActionMatrixCell:hover {{ border: 1.3px solid {t['accent']}; background-color: {t['accent_soft']}; }}"
@@ -660,18 +645,15 @@ class _SearchPopover(QFrame):
         self._list_lay.setSpacing(4)
         self._lay.addWidget(self._list_host)
 
-    def apply_theme(self, t: dict, font_key: str = "noto_sans", scale_key: str = "normal"):
+    def apply_theme(self, t: dict, font_key: str = "wenkai", scale_key: str = "normal"):
         self._theme = t
         self._font_key = normalize_ui_font_key(font_key)
         self._scale_key = normalize_ui_font_scale(scale_key)
-        fam = resolve_ui_font_family(self._font_key)
-        pt_h = round(10.0 * ui_font_scale_factor(self._scale_key), 2)
         self.setStyleSheet(
             f"QFrame#SearchPopover {{ background-color: {t['card']}; border: 1.5px solid {t['accent']}; border-radius: 14px; }}"
         )
-        self._lbl_hdr.setStyleSheet(
-            f"color: {t['text_muted']}; font-family: '{fam}'; font-size: {pt_h}pt; font-weight: 700; padding: 0 6px; background: transparent;"
-        )
+        self._lbl_hdr.setFont(make_ui_font(10.0, bold=True, ls=0.0, font_key=self._font_key, scale_key=self._scale_key))
+        self._lbl_hdr.setStyleSheet(f"color: {t['text_muted']}; padding: 0 6px; background: transparent;")
         self._refresh_row_styles()
 
     def set_results(self, query: str, hits: list[dict]):
@@ -725,11 +707,6 @@ class _SearchPopover(QFrame):
 
     def _refresh_row_styles(self):
         t = self._theme
-        fam = resolve_ui_font_family(self._font_key)
-        fac = ui_font_scale_factor(self._scale_key)
-        pt_t = round(10.8 * fac, 2)
-        pt_p = round(9.8 * fac, 2)
-        base_w = 500 if "Noto" in fam else 400
         for i, btn in enumerate(self._rows):
             sel = i == self._cur_idx
             tl = btn.property("_tl")
@@ -739,18 +716,22 @@ class _SearchPopover(QFrame):
                     f"QPushButton {{ background-color: {t['accent_soft']}; border: none; border-radius: 9px; }}"
                 )
                 if tl:
-                    tl.setStyleSheet(f"color: {t['text']}; font-family: '{fam}'; font-size: {pt_t}pt; font-weight: 700; background: transparent;")
+                    tl.setFont(make_ui_font(10.8, bold=True, ls=0.0, font_key=self._font_key, scale_key=self._scale_key))
+                    tl.setStyleSheet(f"color: {t['text']}; background: transparent;")
                 if pl:
-                    pl.setStyleSheet(f"color: {t['accent']}; font-family: '{fam}'; font-size: {pt_p}pt; font-weight: 700; background: transparent;")
+                    pl.setFont(make_ui_font(9.8, bold=True, ls=0.0, font_key=self._font_key, scale_key=self._scale_key))
+                    pl.setStyleSheet(f"color: {t['accent']}; background: transparent;")
             else:
                 btn.setStyleSheet(
                     f"QPushButton {{ background: transparent; border: none; border-radius: 9px; }}"
                     f"QPushButton:hover {{ background-color: {t['card_alt']}; }}"
                 )
                 if tl:
-                    tl.setStyleSheet(f"color: {t['text']}; font-family: '{fam}'; font-size: {pt_t}pt; font-weight: {base_w}; background: transparent;")
+                    tl.setFont(make_ui_font(10.8, bold=False, ls=0.0, font_key=self._font_key, scale_key=self._scale_key))
+                    tl.setStyleSheet(f"color: {t['text']}; background: transparent;")
                 if pl:
-                    pl.setStyleSheet(f"color: {t['text_muted']}; font-family: '{fam}'; font-size: {pt_p}pt; font-weight: {base_w}; background: transparent;")
+                    pl.setFont(make_ui_font(9.8, bold=False, ls=0.0, font_key=self._font_key, scale_key=self._scale_key))
+                    pl.setStyleSheet(f"color: {t['text_muted']}; background: transparent;")
 
 
 class SettingsDialog(QDialog):
@@ -793,7 +774,7 @@ class SettingsDialog(QDialog):
 
         self._initial_snapshot = copy.deepcopy(getattr(config, "data", {}))
         self._theme_name = str(config.get("theme", "snow_blue") or "snow_blue")
-        self._font_key = normalize_ui_font_key(str(config.get("ui_font", "noto_sans") or "noto_sans"))
+        self._font_key = normalize_ui_font_key(str(config.get("ui_font", "wenkai") or "wenkai"))
         self._scale_key = normalize_ui_font_scale(str(config.get("ui_font_scale", "normal") or "normal"))
         self._provider = str(config.get("llm_provider", "ollama") or "ollama").lower()
         self._tts_provider = str(config.get("tts_provider", "gpt_sovits") or "gpt_sovits").lower()
@@ -1080,7 +1061,7 @@ class SettingsDialog(QDialog):
         self.btn_open_chat.clicked.connect(self._trigger_open_chat_window)
         sb_lay.addWidget(self.btn_open_chat)
         sb_lay.addSpacing(6)
-        self._ver_lbl = QLabel("Mashiro · v2.12", sidebar)
+        self._ver_lbl = QLabel("Mashiro · v2.13", sidebar)
         self._ver_lbl.setProperty("class", "Muted")
         self._ver_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         sb_lay.addWidget(self._ver_lbl)
@@ -1177,7 +1158,7 @@ class SettingsDialog(QDialog):
     def _build_search_index(self):
         entries = [
             {"title": "界面主题配色（素瓷 / 曜石 / 樱霞 / 星穹夜语）", "path": "外观与窗口", "tab": 0, "sub": None, "widget": self._card_themes, "kw": "主题 配色 深色 浅色 樱花 星穹 颜色 theme"},
-            {"title": "界面字体与字体大小切换（思源黑体 / MiSans / 思源宋体）", "path": "外观与窗口", "tab": 0, "sub": None, "widget": self._card_display, "kw": "字体 字号 大小 思源黑体 misans 宋体 微软雅黑 font"},
+            {"title": "界面字体与字体大小切换（霞鹜文楷 / 霞鹜漫黑 / 霞鹜新晰黑 / 寒蝉半圆体）", "path": "外观与窗口", "tab": 0, "sub": None, "widget": self._card_display, "kw": "字体 字号 大小 霞鹜文楷 霞鹜漫黑 霞鹜新晰黑 寒蝉半圆体 font"},
             {"title": "更换自定义 Q 版真白头像", "path": "外观与窗口", "tab": 0, "sub": None, "widget": self.btn_pick_avatar, "kw": "头像 q版 换头像 图片 avatar"},
             {"title": "角色缩放比例 / 不透明度 / 帧率上限", "path": "外观与窗口", "tab": 0, "sub": None, "widget": self._card_display, "kw": "缩放 大小 透明 帧率 fps 性能"},
             {"title": "窗口置顶 / 锁定位置 / 启动问候 / 开机自启", "path": "外观与窗口", "tab": 0, "sub": None, "widget": self._card_win_toggles, "kw": "置顶 锁定 开机 自启 问候 窗口"},
@@ -2275,13 +2256,11 @@ class SettingsDialog(QDialog):
                 txt = "OpenAI 兼容 TTS"
                 bg, fg, dot = (t["accent_soft"], t["accent"], t["accent"])
 
-        fam = resolve_ui_font_family(self._font_key)
-        pt = round(10.4 * ui_font_scale_factor(self._scale_key), 2)
-        base_w = 500 if "Noto" in fam else 400
         self._tts_status_pill.setStyleSheet(f"QFrame#TTSStatusPill {{ background-color: {bg}; border-radius: 16px; border: none; }}")
         self._tts_status_dot.setStyleSheet(f"background-color: {dot}; border-radius: 4px;")
         self.lbl_tts_status.setText(txt)
-        self.lbl_tts_status.setStyleSheet(f"color: {fg}; font-family: '{fam}'; font-size: {pt}pt; font-weight: {base_w}; background: transparent;")
+        self.lbl_tts_status.setFont(make_ui_font(10.2, bold=False, ls=0.0, font_key=self._font_key, scale_key=self._scale_key))
+        self.lbl_tts_status.setStyleSheet(f"color: {fg}; background: transparent;")
 
     def _refresh_gsv_mem_label(self):
         if not hasattr(self, "lbl_gsv_mem_hint"):
@@ -2766,7 +2745,7 @@ class SettingsDialog(QDialog):
     # ================================================================
     def _load_values(self):
         c = self.config
-        self._font_key = normalize_ui_font_key(str(c.get("ui_font", "noto_sans") or "noto_sans"))
+        self._font_key = normalize_ui_font_key(str(c.get("ui_font", "wenkai") or "wenkai"))
         self._scale_key = normalize_ui_font_scale(str(c.get("ui_font_scale", "normal") or "normal"))
         self.seg_ui_font.setValue(self._font_key)
         self.seg_ui_font_scale.setValue(self._scale_key)
@@ -2939,9 +2918,7 @@ class SettingsDialog(QDialog):
         t = get_theme(key)
         fk = self._font_key
         sk = self._scale_key
-        fam = resolve_ui_font_family(fk)
         fac = ui_font_scale_factor(sk)
-        base_w = 500 if "Noto" in fam else 400
 
         pal = self.palette()
         pal.setColor(QPalette.ColorRole.Window, QColor(t["bg"]))
@@ -2959,15 +2936,8 @@ class SettingsDialog(QDialog):
         sb_pill_bg = "rgba(255, 255, 255, 0.08)" if dark_sb else t["card"]
         sb_pill_bd = "rgba(255, 255, 255, 0.14)" if dark_sb else t["border"]
         sb_text = t.get("sidebar_text", t["text"])
-        sb_muted = t.get("sidebar_muted", t["text_muted"])
         danger_bg = "#2A181B" if t.get("is_dark") else "#FEF2F2"
         danger_bd = "#7F1D1D" if t.get("is_dark") else "#FECACA"
-
-        pt_search = round(10.6 * fac, 2)
-        pt_danger = round(10.8 * fac, 2)
-        pt_pill = round(10.2 * fac, 2)
-        pt_name = round(18.5 * fac, 2)
-        pt_en = round(9.0 * fac, 2)
         serif_fam = resolve_nameplate_serif_family()
 
         extra_qss = f"""
@@ -2983,23 +2953,14 @@ class SettingsDialog(QDialog):
         }}
         QLabel#SidebarNameplate {{
             color: {"#FFF6E8" if dark_sb else t['text']};
-            font-family: "{serif_fam}", "{fam}";
-            font-size: {pt_name}pt;
-            font-weight: 600;
             background: transparent;
         }}
         QLabel#SidebarEnTag {{
             color: {"#A3B2DE" if dark_sb else t['text_muted']};
-            font-family: "Segoe UI", "{fam}";
-            font-size: {pt_en}pt;
-            font-weight: 600;
             background: transparent;
         }}
         QLabel#SidebarStatusText {{
             color: {sb_text if dark_sb else t['text_muted']};
-            font-family: "{fam}", "Microsoft YaHei UI";
-            font-size: {pt_pill}pt;
-            font-weight: {base_w};
             background: transparent;
         }}
         QLineEdit#SidebarSearch {{
@@ -3008,9 +2969,6 @@ class SettingsDialog(QDialog):
             border: 1px solid {sb_search_bd};
             border-radius: 10px;
             padding: 5px 12px;
-            font-family: "{fam}", "Microsoft YaHei UI";
-            font-size: {pt_search}pt;
-            font-weight: {base_w};
         }}
         QLineEdit#SidebarSearch:focus {{
             border: 1.5px solid {t['accent']};
@@ -3021,9 +2979,6 @@ class SettingsDialog(QDialog):
             border: 1px solid {danger_bd};
             border-radius: 9px;
             padding: 7px 14px;
-            font-family: "{fam}", "Microsoft YaHei UI";
-            font-size: {pt_danger}pt;
-            font-weight: {base_w};
         }}
         QPushButton#DangerSoftBtn:hover {{
             border-color: {t['danger']};
@@ -3031,24 +2986,60 @@ class SettingsDialog(QDialog):
         """
         self.setStyleSheet(build_dialog_qss(t, font_key=fk, scale_key=sk) + extra_qss)
 
-        # N1 铭牌宽字距设置（通过 QFont 施加 letterSpacing，不受 QSS 压扁）
-        self.lbl_sidebar_name.setFont(
-            make_ui_font(18.5, weight=QFont.Weight.DemiBold, ls=5.0, font_key=fk, scale_key=sk, family_override=serif_fam)
-        )
-        self.lbl_sidebar_en.setFont(
-            make_ui_font(9.0, weight=QFont.Weight.DemiBold, ls=3.4, font_key=fk, scale_key=sk, family_override="Segoe UI")
-        )
-        self._lbl_data_path.setFont(QFont("Cascadia Mono", round(10.0 * fac, 2)))
+        # v7 纯 QFont 整数像素驱动（全窗口零 QSS font-family/font-weight 覆盖，杜绝静默回退微软雅黑）
+        body_font = make_ui_font(10.8, bold=False, ls=0.0, font_key=fk, scale_key=sk)
+        self.setFont(body_font)
+
+        for lbl in self.findChildren(QLabel):
+            if isinstance(lbl, HintBadge):
+                continue
+            cls = lbl.property("class") or ""
+            oname = lbl.objectName()
+            if cls == "PageTitle":
+                lbl.setFont(make_ui_font(19.5, bold=True, ls=0.0, font_key=fk, scale_key=sk))
+            elif cls == "GroupTitle":
+                lbl.setFont(make_ui_font(11.8, bold=True, ls=0.0, font_key=fk, scale_key=sk))
+            elif cls == "ValBadge":
+                lbl.setFont(make_ui_font(10.4, bold=True, ls=0.0, font_key=fk, scale_key=sk))
+            elif cls == "Muted":
+                lbl.setFont(make_ui_font(10.4, bold=False, ls=0.0, font_key=fk, scale_key=sk))
+            elif oname == "SidebarNameplate":
+                lbl.setFont(make_ui_font(19.5, bold=True, ls=5.0, font_key=fk, scale_key=sk, family_override=serif_fam))
+            elif oname == "SidebarEnTag":
+                lbl.setFont(make_ui_font(9.0, bold=True, ls=3.0, font_key=fk, scale_key=sk, family_override="Segoe UI"))
+            elif oname == "SidebarStatusText":
+                lbl.setFont(make_ui_font(10.2, bold=False, ls=0.0, font_key=fk, scale_key=sk))
+            else:
+                lbl.setFont(body_font)
+
+        for btn in self.findChildren(QPushButton):
+            cls = btn.property("class") or ""
+            if cls == "PrimaryBtn":
+                btn.setFont(make_ui_font(10.8, bold=True, ls=0.0, font_key=fk, scale_key=sk))
+            elif cls == "ChipBtn":
+                btn.setFont(make_ui_font(10.2, bold=False, ls=0.0, font_key=fk, scale_key=sk))
+            else:
+                btn.setFont(make_ui_font(10.6, bold=False, ls=0.0, font_key=fk, scale_key=sk))
+
+        for cls_t in (QLineEdit, QComboBox, QTextEdit):
+            for inp in self.findChildren(cls_t):
+                if inp.objectName() == "SidebarSearch":
+                    inp.setFont(make_ui_font(10.4, bold=False, ls=0.0, font_key=fk, scale_key=sk))
+                else:
+                    inp.setFont(body_font)
+
+        mono_f = QFont("Cascadia Mono")
+        mono_f.setPixelSize(max(12, int(round(10.0 * fac * 4.0 / 3.0))))
+        mono_f.setHintingPreference(QFont.HintingPreference.PreferNoHinting)
+        self._lbl_data_path.setFont(mono_f)
 
         for lbl, base_pt in self._bold_labels:
-            pt_l = round(base_pt * fac, 2)
-            lbl.setFont(make_ui_font(base_pt, bold=True, ls=0.45, font_key=fk, scale_key=sk))
-            lbl.setStyleSheet(f"color: {t['text']}; font-family: '{fam}'; font-size: {pt_l}pt; font-weight: 700; background: transparent;")
+            lbl.setFont(make_ui_font(base_pt, bold=True, ls=0.0, font_key=fk, scale_key=sk))
+            lbl.setStyleSheet(f"color: {t['text']}; background: transparent;")
 
         for fl in self._field_labels:
-            pt_f = round(10.4 * fac, 2)
-            fl.setFont(make_ui_font(10.4, bold=True, ls=0.35, font_key=fk, scale_key=sk))
-            fl.setStyleSheet(f"color: {t['text_muted']}; font-family: '{fam}'; font-size: {pt_f}pt; font-weight: 700; background: transparent;")
+            fl.setFont(make_ui_font(10.4, bold=True, ls=0.0, font_key=fk, scale_key=sk))
+            fl.setStyleSheet(f"color: {t['text_muted']}; background: transparent;")
 
         for sa in self._scroll_areas:
             vp = sa.viewport()
@@ -3061,11 +3052,11 @@ class SettingsDialog(QDialog):
         sb_hover = t.get("sidebar_hover_bg", t["card_alt"])
         sb_active_bg = t.get("sidebar_active_bg", t["accent_soft"])
         sb_active_text = t.get("sidebar_active_text", t["accent"])
-        pt_chat = round(10.8 * fac, 2)
         self.btn_open_chat.setIcon(make_icon("chat", sb_active_text, 15))
+        self.btn_open_chat.setFont(make_ui_font(10.8, bold=True, ls=0.0, font_key=fk, scale_key=sk))
         self.btn_open_chat.setStyleSheet(
             f"QPushButton {{ text-align: center; padding: 6px 12px; border: 1px solid {sb_search_bd}; border-radius: 10px;"
-            f" background-color: {sb_active_bg}; color: {sb_text}; font-family: '{fam}'; font-size: {pt_chat}pt; font-weight: 700; }}"
+            f" background-color: {sb_active_bg}; color: {sb_text}; }}"
             f"QPushButton:hover {{ background-color: {sb_hover}; }}"
         )
 
@@ -3116,19 +3107,19 @@ class SettingsDialog(QDialog):
 
     def _refresh_scale_presets(self):
         t = get_theme(self._theme_name)
-        pt = round(10.0 * ui_font_scale_factor(self._scale_key), 2)
         cur = self.sld_scale.value() if hasattr(self, "sld_scale") else 100
         for pct, pb in self._scale_presets:
             act = abs(cur - pct) <= 1
+            pb.setFont(make_ui_font(10.0, bold=act, ls=0.0, font_key=self._font_key, scale_key=self._scale_key))
             if act:
                 pb.setStyleSheet(
                     f"QPushButton {{ background-color: {t['accent_soft']}; color: {t['accent']};"
-                    f" border: 1.2px solid {t['accent']}; border-radius: 8px; font-family: 'Segoe UI'; font-weight: 700; font-size: {pt}pt; }}"
+                    f" border: 1.2px solid {t['accent']}; border-radius: 8px; }}"
                 )
             else:
                 pb.setStyleSheet(
                     f"QPushButton {{ background-color: {t['card_alt']}; color: {t['text_muted']};"
-                    f" border: 1px solid {t['border']}; border-radius: 8px; font-family: 'Segoe UI'; font-weight: 500; font-size: {pt}pt; }}"
+                    f" border: 1px solid {t['border']}; border-radius: 8px; }}"
                     f"QPushButton:hover {{ border-color: {t['accent']}; color: {t['text']}; }}"
                 )
 
@@ -3530,7 +3521,7 @@ class SettingsDialog(QDialog):
             self._on_live_preview(
                 {
                     "theme": self._initial_snapshot.get("theme", "snow_blue"),
-                    "ui_font": self._initial_snapshot.get("ui_font", "noto_sans"),
+                    "ui_font": self._initial_snapshot.get("ui_font", "wenkai"),
                     "ui_font_scale": self._initial_snapshot.get("ui_font_scale", "normal"),
                     "scale": self._initial_snapshot.get("scale", 1.0),
                     "opacity": self._initial_snapshot.get("opacity", 1.0),

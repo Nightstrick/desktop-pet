@@ -32,11 +32,17 @@ from pet.ui.pet_window import PetWindow
 from pet.ui.settings_dialog import SettingsDialog
 
 
+_QAPP = None
+
+
 def _ensure_qapp():
+    global _QAPP
     app = QApplication.instance()
     if app is None:
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
         app = QApplication([])
+    _QAPP = app
+    app.setQuitOnLastWindowClosed(False)
     return app
 
 
@@ -2352,7 +2358,9 @@ class TestV21SearchLinksParserAndSensing(unittest.TestCase):
                 dlg.close()
 
     def test_v212_global_typography_and_quick_menu_v6(self):
-        """验证 v6 全局字体/字号引擎、设置中心实时预览与取消回滚、技能中文名及右键浮盘同步。"""
+        """验证 v7 内置屏显字体/整数像素 FreeType 引擎、设置中心取消回滚、技能中文名及浮盘拖动跟随。"""
+        from PySide6.QtCore import QPoint, QRect, Qt
+        from PySide6.QtGui import QFont
         from pet.ui.chat_window import ChatWindow
         from pet.ui.notes_window import NotesWindow
         from pet.ui.quick_menu import PetQuickMenu
@@ -2360,6 +2368,7 @@ class TestV21SearchLinksParserAndSensing(unittest.TestCase):
         from pet.ui.theme import (
             apply_app_typography,
             current_ui_typography,
+            load_bundled_fonts,
             make_ui_font,
             normalize_ui_font_key,
             normalize_ui_font_scale,
@@ -2370,27 +2379,32 @@ class TestV21SearchLinksParserAndSensing(unittest.TestCase):
 
         _ensure_qapp()
 
-        # 1) 字体与字号引擎规范化、回退与缩放因子
-        self.assertEqual(normalize_ui_font_key("misans"), "misans")
-        self.assertEqual(normalize_ui_font_key("unknown_font"), "noto_sans")
+        # 1) 内置 4 款静态屏显字体加载、旧键平滑迁移与整数像素抗锯齿配置
+        loaded = load_bundled_fonts()
+        self.assertGreaterEqual(len(loaded), 4)
+        self.assertEqual(normalize_ui_font_key("marker"), "marker")
+        self.assertEqual(normalize_ui_font_key("chillround"), "chillround")
+        self.assertEqual(normalize_ui_font_key("noto_sans"), "wenkai")
+        self.assertEqual(normalize_ui_font_key("unknown_font"), "wenkai")
         self.assertEqual(normalize_ui_font_scale("large"), "large")
         self.assertEqual(normalize_ui_font_scale("huge"), "normal")
         self.assertAlmostEqual(ui_font_scale_factor("compact"), 0.92, places=2)
         self.assertAlmostEqual(ui_font_scale_factor("normal"), 1.00, places=2)
         self.assertAlmostEqual(ui_font_scale_factor("large"), 1.08, places=2)
-        for fk in ("noto_sans", "misans", "noto_serif", "yahei"):
+        for fk in ("wenkai", "marker", "neoxihei", "chillround"):
             self.assertTrue(len(resolve_ui_font_family(fk)) > 0)
 
-        apply_app_typography("misans", "large")
-        self.assertEqual(current_ui_typography(), ("misans", "large"))
+        apply_app_typography("marker", "large")
+        self.assertEqual(current_ui_typography(), ("marker", "large"))
         f_def = make_ui_font(10.0)
-        self.assertAlmostEqual(f_def.pointSizeF(), 10.8, places=1)
-        apply_app_typography("noto_sans", "normal")
+        self.assertEqual(f_def.pixelSize(), 14)
+        self.assertEqual(f_def.hintingPreference(), QFont.HintingPreference.PreferNoHinting)
+        apply_app_typography("wenkai", "normal")
 
-        # 2) SettingsDialog v6 字体字号实时切换、搜索「字体」直达与取消回滚
+        # 2) SettingsDialog v7 字体字号实时切换、搜索「字体」直达与取消回滚
         with tempfile.TemporaryDirectory() as td:
             cfg = Config(Path(td) / "cfg_v6.json")
-            self.assertEqual(cfg.get("ui_font"), "noto_sans")
+            self.assertEqual(cfg.get("ui_font"), "wenkai")
             self.assertEqual(cfg.get("ui_font_scale"), "normal")
             am = AssetManager(max_cached_clips=2)
             am.preload(["idle"])
@@ -2406,12 +2420,12 @@ class TestV21SearchLinksParserAndSensing(unittest.TestCase):
             )
             try:
                 dlg.show()
-                dlg._select_ui_font("noto_serif")
+                dlg._select_ui_font("neoxihei")
                 dlg._select_ui_font_scale("large")
                 collected = dlg._collect_settings()
-                self.assertEqual(collected["ui_font"], "noto_serif")
+                self.assertEqual(collected["ui_font"], "neoxihei")
                 self.assertEqual(collected["ui_font_scale"], "large")
-                self.assertTrue(any(p.get("ui_font") == "noto_serif" for p in previews))
+                self.assertTrue(any(p.get("ui_font") == "neoxihei" for p in previews))
                 self.assertTrue(any(p.get("ui_font_scale") == "large" for p in previews))
 
                 # 全部注册技能都拥有中文易读标题映射
@@ -2431,21 +2445,79 @@ class TestV21SearchLinksParserAndSensing(unittest.TestCase):
 
                 # 未保存取消应通过 on_live_preview 回滚字体与字号
                 dlg.reject()
-                self.assertEqual(previews[-1].get("ui_font"), "noto_sans")
+                self.assertEqual(previews[-1].get("ui_font"), "wenkai")
                 self.assertEqual(previews[-1].get("ui_font_scale"), "normal")
             finally:
                 ts.cancel()
                 dlg.close()
 
-            # 3) PetQuickMenu v6 与全部附属 UI 窗口支持热切字体字号
-            qm = PetQuickMenu(asset_manager=am)
+            # 3) PetQuickMenu v7 使用 Tool 窗口支持无界相对跟随 + F2 星潮涟漪动效 + 隐藏停帧
+            pet_win = PetWindow(fps=24)
+            pet_win.move(400, 140)
+            qm = PetQuickMenu(asset_manager=am, pet_window=pet_win)
             self.assertEqual(qm.width(), 460)
             self.assertEqual(qm.height(), 352)
+            self.assertEqual(qm.windowType(), Qt.WindowType.Tool)
+            self.assertNotEqual(qm.windowType(), Qt.WindowType.Popup)
             qm.set_theme("starlight")
-            qm.set_typography("misans", "large")
+            qm.set_typography("chillround", "large")
+            qm.popup_at(QPoint(520, 260), anchor_rect=QRect(480, 180, 180, 220))
+            self.assertTrue(qm._anim_timer.isActive())
+            pos_before = qm.pos()
+            rel_offset = pos_before - pet_win.pos()
+
+            # 相对位置锁定：上下左右均可自由超出屏幕边缘（负坐标 / 超出右底边界）
+            for test_pet_pos in (QPoint(-120, -90), QPoint(1980, 1120), QPoint(560, 220)):
+                pet_win.move(test_pet_pos)
+                qm.follow_anchor(QRect(test_pet_pos.x() + 80, test_pet_pos.y() + 40, 180, 220), pet_pos=test_pet_pos)
+                self.assertEqual(qm.pos(), test_pet_pos + rel_offset)
+                self.assertTrue(qm.isVisible())
+
+            # F2 悬停指向流光 + 缝隙粘滞不回中 + 抵达聚焦小涟漪（左右停靠均能正常推演绘制）
+            for side in ("left", "right"):
+                qm._dock_side = side
+                qm._rebuild_geometry()
+                qm._pointer_inside = True
+                qm._comet_target_id = ""
+                qm._hover_id = "timer"
+                qm._on_hover_changed("timer")
+                self.assertGreaterEqual(len(qm._arrival_ripples), 1)
+                for _ in range(10):
+                    qm._last_tick_ts = 0.0
+                    qm._on_anim_tick()
+                self.assertGreater(qm._comet_u, 0.85)
+                # 滑过按钮间隙（_hover_id 变空）时，在缓冲期内绝不回中跳动
+                u_on_timer = qm._comet_u
+                qm._hover_id = ""
+                qm._on_hover_changed("")
+                for _ in range(4):
+                    qm._last_tick_ts = 0.0
+                    qm._on_anim_tick()
+                self.assertEqual(qm._comet_target_id, "timer")
+                self.assertGreater(qm._comet_u, u_on_timer - 0.03)
+                # 超过离开缓冲期后，应清空目标并轻柔滑回轨道中点 0.50
+                import time as _t
+                qm._pointer_inside = False
+                qm._hover_lost_ts = _t.monotonic() - 1.0
+                for _ in range(18):
+                    qm._last_tick_ts = 0.0
+                    qm._on_anim_tick()
+                self.assertEqual(qm._comet_target_id, "")
+                self.assertLess(qm._comet_u, 0.62)
+                # 验证原生 ToolTip 事件可正常响应按钮区与空白区且不抛异常
+                from PySide6.QtCore import QEvent
+                from PySide6.QtGui import QHelpEvent
+                t_center = qm._layout_cache["timer"].center().toPoint()
+                self.assertTrue(qm.event(QHelpEvent(QEvent.Type.ToolTip, t_center, qm.mapToGlobal(t_center))))
+                self.assertTrue(qm.event(QHelpEvent(QEvent.Type.ToolTip, QPoint(2, 2), qm.mapToGlobal(QPoint(2, 2)))))
+                qm.grab()  # 真实触发 paintEvent 全路径渲染无异常
+
             qm.set_theme("midnight")
-            qm.set_typography("noto_sans", "normal")
+            qm.set_typography("wenkai", "normal")
+            qm.hide()
+            self.assertFalse(qm._anim_timer.isActive())  # 隐藏立即停帧，0% CPU
             qm.close()
+            pet_win.close()
 
             bub = Bubble()
             cb = ConfirmBubble()
@@ -2454,10 +2526,13 @@ class TestV21SearchLinksParserAndSensing(unittest.TestCase):
             cw = ChatWindow(asset_manager=am)
             nw = NotesWindow(notes_service=ns, timer_service=ts, config=cfg)
             tw = TimerWindow(timer_service=ts)
-            for w in (bub, cb, bar, hist, cw, nw, tw):
-                w.set_typography("misans", "compact")
-                w.set_typography("noto_sans", "normal")
+            for w in (bub, cb, bar, hist, cw, nw, tw, qm, pet_win):
+                if hasattr(w, "set_typography"):
+                    w.set_typography("marker", "compact")
+                    w.set_typography("wenkai", "normal")
                 w.close()
+                w.deleteLater()
+            QApplication.processEvents()
 
 
 if __name__ == "__main__":

@@ -1,4 +1,9 @@
+import os
 import sys
+
+# 启用 Qt 内置 FreeType 字体引擎：彻底消除 Windows DirectWrite/ClearType 下的中文横画断墨与竖画过锐
+if sys.platform == "win32":
+    os.environ.setdefault("QT_QPA_PLATFORM", "windows:fontengine=freetype")
 
 from PySide6.QtWidgets import QApplication
 

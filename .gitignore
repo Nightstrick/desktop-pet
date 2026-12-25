@@ -19,6 +19,9 @@ assets/thumbs/*.png
 assets/sounds/
 assets/voice_refs/*.wav
 !assets/voice_refs/manifest.json
+assets/fonts/*.ttf
+assets/fonts/*.otf
+!assets/fonts/.gitkeep
 
 # 素材流水线的中间产物（体积大，不进仓库）
 assets/raw/

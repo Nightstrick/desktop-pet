@@ -48,7 +48,7 @@ class Bubble(QWidget):
         self._spoken_lang = ""
         self._zh_text = ""
         self._plain_text = ""
-        self._font_key = "noto_sans"
+        self._font_key = "wenkai"
         self._scale_key = "normal"
         self._font = make_ui_font(10.6, bold=False, ls=0.35, font_key=self._font_key, scale_key=self._scale_key)
         self._theme = get_theme("snow_blue")
@@ -95,7 +95,7 @@ class Bubble(QWidget):
             self._render_label_html()
         self.update()
 
-    def set_typography(self, font_key: str = "noto_sans", scale_key: str = "normal"):
+    def set_typography(self, font_key: str = "wenkai", scale_key: str = "normal"):
         self._font_key = normalize_ui_font_key(font_key)
         self._scale_key = normalize_ui_font_scale(scale_key)
         self._font = make_ui_font(10.6, bold=False, ls=0.35, font_key=self._font_key, scale_key=self._scale_key)
@@ -281,7 +281,7 @@ class ConfirmBubble(QWidget):
 
         self._title = "敏感操作确认"
         self._text = ""
-        self._font_key = "noto_sans"
+        self._font_key = "wenkai"
         self._scale_key = "normal"
         self._font = make_ui_font(10.2, bold=False, ls=0.3, font_key=self._font_key, scale_key=self._scale_key)
         self._title_font = make_ui_font(10.8, bold=True, ls=0.4, font_key=self._font_key, scale_key=self._scale_key)
@@ -304,7 +304,7 @@ class ConfirmBubble(QWidget):
         self._apply_theme_styles()
         self.update()
 
-    def set_typography(self, font_key: str = "noto_sans", scale_key: str = "normal"):
+    def set_typography(self, font_key: str = "wenkai", scale_key: str = "normal"):
         self._font_key = normalize_ui_font_key(font_key)
         self._scale_key = normalize_ui_font_scale(scale_key)
         self._font = make_ui_font(10.2, bold=False, ls=0.3, font_key=self._font_key, scale_key=self._scale_key)
@@ -315,16 +315,14 @@ class ConfirmBubble(QWidget):
 
     def _apply_theme_styles(self):
         t = self._theme
-        fam = resolve_ui_font_family(self._font_key)
-        pt = round(9.6 * ui_font_scale_factor(self._scale_key), 2)
+        self.btn_ok.setFont(make_ui_font(9.8, bold=True, ls=0.0, font_key=self._font_key, scale_key=self._scale_key))
+        self.btn_cancel.setFont(make_ui_font(9.8, bold=False, ls=0.0, font_key=self._font_key, scale_key=self._scale_key))
         self.btn_ok.setStyleSheet(
-            f"QPushButton {{ background: {t['warn_border']}; color: #FFFFFF; border: none;"
-            f" border-radius: 7px; font-family: '{fam}'; font-size: {pt}pt; font-weight: 700; }}"
+            f"QPushButton {{ background: {t['warn_border']}; color: #FFFFFF; border: none; border-radius: 7px; }}"
             f"QPushButton:hover {{ background: #B45309; }}"
         )
         self.btn_cancel.setStyleSheet(
-            f"QPushButton {{ background: {t['card']}; color: {t['text']}; border: 1px solid {t['border']};"
-            f" border-radius: 7px; font-family: '{fam}'; font-size: {pt}pt; }}"
+            f"QPushButton {{ background: {t['card']}; color: {t['text']}; border: 1px solid {t['border']}; border-radius: 7px; }}"
             f"QPushButton:hover {{ border-color: {t['accent']}; }}"
         )
 

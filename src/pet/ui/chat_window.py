@@ -628,14 +628,14 @@ class ChatWindow(QWidget):
             f"QFrame#ChatFooter {{ background-color: {t['card']}; border-top: 1px solid {t['border']};"
             f" border-bottom-left-radius: 14px; border-bottom-right-radius: 14px; }}"
         )
-        fam = resolve_ui_font_family(self._font_key)
-        pt_chip = round(9.2 * ui_font_scale_factor(self._scale_key), 2)
+        chip_font = make_ui_font(9.2, bold=False, ls=0.0, font_key=self._font_key, scale_key=self._scale_key)
         chip_qss = (
             f"QPushButton {{ background: {t['card_alt']}; color: {t['text']}; border: 1px solid {t['border']};"
-            f" border-radius: 12px; padding: 0 9px; font-family: '{fam}'; font-size: {pt_chip}pt; }}"
+            f" border-radius: 12px; padding: 0 9px; }}"
             f"QPushButton:hover {{ border-color: {t['accent']}; color: {t['accent']}; }}"
         )
         for cb in self._chip_buttons:
+            cb.setFont(chip_font)
             cb.setStyleSheet(chip_qss)
 
         self.composer_box.setStyleSheet(

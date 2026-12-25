@@ -21,6 +21,7 @@ ROOT = app_root()
 RES_ROOT = resource_root()
 
 ASSETS = RES_ROOT / "assets"
+FONTS = ASSETS / "fonts"
 SPRITES = ASSETS / "sprites"
 THUMBS = ASSETS / "thumbs"
 UI_ASSETS = ASSETS / "ui"

@@ -6,6 +6,8 @@ from PySide6.QtCore import Property, QEasingCurve, QPointF, QPropertyAnimation, 
 from PySide6.QtGui import QColor, QFont, QFontDatabase, QImage, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import QApplication, QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
 
+from pet.paths import FONTS
+
 
 THEMES: dict[str, dict] = {
     "snow_blue": {
@@ -118,14 +120,21 @@ THEMES: dict[str, dict] = {
 
 
 # =====================================================================
-# 全局字体与字号引擎（自动检测本机字体并优雅回退，校准 Windows DirectWrite 字重）
+# v7 全局字体与字号引擎（内置 4 款开源静态屏显 TTF + Qt FreeType 整数像素渲染）
 # =====================================================================
 UI_FONT_PRESETS: list[tuple[str, str, tuple[str, ...]]] = [
-    ("noto_sans", "思源黑体", ("Noto Sans SC", "Microsoft YaHei UI", "Microsoft YaHei")),
-    ("misans", "MiSans", ("MiSans", "Noto Sans SC", "Microsoft YaHei UI", "Microsoft YaHei")),
-    ("noto_serif", "思源宋体", ("Noto Serif SC", "Microsoft YaHei UI", "Microsoft YaHei")),
-    ("yahei", "微软雅黑", ("Microsoft YaHei UI", "Microsoft YaHei")),
+    ("wenkai", "霞鹜文楷", ("LXGW WenKai GB Screen", "Microsoft YaHei UI", "Microsoft YaHei")),
+    ("marker", "霞鹜漫黑", ("LXGW Marker Gothic", "Microsoft YaHei UI", "Microsoft YaHei")),
+    ("neoxihei", "霞鹜新晰黑", ("LXGW Neo XiHei Screen", "Microsoft YaHei UI", "Microsoft YaHei")),
+    ("chillround", "寒蝉半圆体", ("ChillRoundM", "Microsoft YaHei UI", "Microsoft YaHei")),
 ]
+
+_BUNDLED_FONT_FILES: tuple[str, ...] = (
+    "LXGWWenKaiGBScreen.ttf",
+    "LXGWMarkerGothic-Regular.ttf",
+    "LXGWNeoXiHeiScreen.ttf",
+    "ChillRoundM.ttf",
+)
 
 UI_FONT_SCALES: list[tuple[str, str, float]] = [
     ("compact", "紧凑", 0.92),
@@ -135,7 +144,9 @@ UI_FONT_SCALES: list[tuple[str, str, float]] = [
 
 _FONT_FAMILIES_CACHE: set[str] | None = None
 _RESOLVED_FONT_CACHE: dict[str, str] = {}
-_ACTIVE_UI_FONT_KEY: str = "noto_sans"
+_BUNDLED_FONTS_APP_ID: int | None = None
+_BUNDLED_LOADED_FAMILIES: list[str] = []
+_ACTIVE_UI_FONT_KEY: str = "wenkai"
 _ACTIVE_UI_SCALE_KEY: str = "normal"
 
 
@@ -143,8 +154,44 @@ def current_ui_typography() -> tuple[str, str]:
     return _ACTIVE_UI_FONT_KEY, _ACTIVE_UI_SCALE_KEY
 
 
+def load_bundled_fonts() -> list[str]:
+    """将 assets/fonts/ 下的静态屏显 TTF 字体注册到当前 QApplication，彻底摆脱系统缺字重与可变字体断墨。"""
+    global _BUNDLED_FONTS_APP_ID, _BUNDLED_LOADED_FAMILIES, _FONT_FAMILIES_CACHE, _RESOLVED_FONT_CACHE
+    app = QApplication.instance()
+    if app is None:
+        return []
+    app_id = id(app)
+    if _BUNDLED_FONTS_APP_ID == app_id:
+        return list(_BUNDLED_LOADED_FAMILIES)
+    loaded: list[str] = []
+    if FONTS.is_dir():
+        seen: set[Path] = set()
+        ordered = [FONTS / fn for fn in _BUNDLED_FONT_FILES if (FONTS / fn).is_file()]
+        for extra in sorted(FONTS.glob("*.ttf")) + sorted(FONTS.glob("*.otf")):
+            if extra not in ordered:
+                ordered.append(extra)
+        for fp in ordered:
+            if fp in seen:
+                continue
+            seen.add(fp)
+            try:
+                fid = QFontDatabase.addApplicationFont(str(fp))
+                if fid >= 0:
+                    for fam in QFontDatabase.applicationFontFamilies(fid):
+                        if fam and fam not in loaded:
+                            loaded.append(fam)
+            except Exception:
+                continue
+    _BUNDLED_FONTS_APP_ID = app_id
+    _BUNDLED_LOADED_FAMILIES = loaded
+    _FONT_FAMILIES_CACHE = None
+    _RESOLVED_FONT_CACHE.clear()
+    return list(loaded)
+
+
 def _installed_font_families() -> set[str]:
     global _FONT_FAMILIES_CACHE
+    load_bundled_fonts()
     if _FONT_FAMILIES_CACHE is None:
         try:
             if QApplication.instance() is not None:
@@ -157,9 +204,9 @@ def _installed_font_families() -> set[str]:
 
 
 def normalize_ui_font_key(font_key: str) -> str:
-    k = str(font_key or "noto_sans").strip().lower()
+    k = str(font_key or "wenkai").strip().lower()
     valid = {item[0] for item in UI_FONT_PRESETS}
-    return k if k in valid else "noto_sans"
+    return k if k in valid else "wenkai"
 
 
 def normalize_ui_font_scale(scale_key: str) -> str:
@@ -168,13 +215,13 @@ def normalize_ui_font_scale(scale_key: str) -> str:
     return k if k in valid else "normal"
 
 
-def resolve_ui_font_family(font_key: str = "noto_sans") -> str:
-    """按预设优先级解析本机已安装的 UI 字体，跨机器无该字体时自动回退至 Microsoft YaHei UI。"""
+def resolve_ui_font_family(font_key: str = "wenkai") -> str:
+    """按预设优先级解析已加载的静态屏显字体，异常缺失时回退 Microsoft YaHei UI。"""
     k = normalize_ui_font_key(font_key)
+    installed = _installed_font_families()
     if k in _RESOLVED_FONT_CACHE:
         return _RESOLVED_FONT_CACHE[k]
-    installed = _installed_font_families()
-    candidates = ("Noto Sans SC", "Microsoft YaHei UI", "Microsoft YaHei")
+    candidates = ("LXGW WenKai GB Screen", "Microsoft YaHei UI", "Microsoft YaHei")
     for pk, _lbl, cands in UI_FONT_PRESETS:
         if pk == k:
             candidates = cands
@@ -191,9 +238,9 @@ def resolve_ui_font_family(font_key: str = "noto_sans") -> str:
 
 
 def resolve_nameplate_serif_family() -> str:
-    """N1 侧栏「真白」铭牌专用优雅衬线体（优先 Noto Serif SC，缺失时回退宋体/微软雅黑）。"""
+    """N1 侧栏「真白」大铭牌专用人文手写楷体（优先内置霞鹜文楷屏显版，绝不碰断墨可变宋体）。"""
     installed = _installed_font_families()
-    for cand in ("Noto Serif SC", "STSong", "SimSun", "Microsoft YaHei UI"):
+    for cand in ("LXGW WenKai GB Screen", "LXGW Neo XiHei Screen", "Microsoft YaHei UI"):
         if not installed or cand in installed:
             return cand
     return "Microsoft YaHei"
@@ -207,11 +254,8 @@ def ui_font_scale_factor(scale_key: str = "normal") -> float:
     return 1.0
 
 
-def ui_base_weight(font_key: str = "noto_sans") -> QFont.Weight:
-    """Windows DirectWrite 字重补偿：Noto Sans/Serif Regular 400 偏细，基础正文用 Medium 500 更清晰扎实。"""
-    fam = resolve_ui_font_family(font_key)
-    if "Noto" in fam:
-        return QFont.Weight.Medium
+def ui_base_weight(font_key: str = "wenkai") -> QFont.Weight:
+    """静态屏显字体本身已针对屏幕加厚横画，正文用标准 Normal 400 即扎实饱满。"""
     return QFont.Weight.Normal
 
 
@@ -220,34 +264,40 @@ def make_ui_font(
     *,
     bold: bool = False,
     weight: QFont.Weight | None = None,
-    ls: float = 0.4,
+    ls: float = 0.0,
     font_key: str | None = None,
     scale_key: str | None = None,
     family_override: str = "",
 ) -> QFont:
+    """v7 整数像素 + FreeType 平滑灰度抗锯齿字体工厂：杜绝横画断墨、竖画过锐与亚像素发虚。"""
     fk = _ACTIVE_UI_FONT_KEY if not font_key else normalize_ui_font_key(font_key)
     sk = _ACTIVE_UI_SCALE_KEY if not scale_key else normalize_ui_font_scale(scale_key)
     fam = family_override or resolve_ui_font_family(fk)
     fac = ui_font_scale_factor(sk)
     f = QFont(fam)
-    f.setPointSizeF(round(float(pt) * fac, 2))
+    px = max(11, int(round(float(pt) * fac * 4.0 / 3.0)))
+    f.setPixelSize(px)
     if weight is not None:
         f.setWeight(weight)
     else:
         f.setWeight(QFont.Weight.Bold if bold else ui_base_weight(fk))
-    if ls:
-        f.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, float(ls))
+    f.setHintingPreference(QFont.HintingPreference.PreferNoHinting)
+    f.setStyleStrategy(QFont.StyleStrategy.PreferAntialias | QFont.StyleStrategy.NoSubpixelAntialias)
+    # 仅在大字展示（>= 1px）施加整数宽字距；正文字距保持 0，杜绝小数字距引起的相邻字亚像素错位
+    if ls >= 1.0:
+        f.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, float(round(ls)))
     return f
 
 
-def apply_app_typography(font_key: str = "noto_sans", scale_key: str = "normal"):
-    """同步 QApplication 默认字体，让全局气泡、提示框与原生控件统一观感。"""
+def apply_app_typography(font_key: str = "wenkai", scale_key: str = "normal"):
+    """注册内置屏显字体并同步 QApplication 默认字体，让全应用所有窗口观感一致。"""
     global _ACTIVE_UI_FONT_KEY, _ACTIVE_UI_SCALE_KEY
+    load_bundled_fonts()
     _ACTIVE_UI_FONT_KEY = normalize_ui_font_key(font_key)
     _ACTIVE_UI_SCALE_KEY = normalize_ui_font_scale(scale_key)
     app = QApplication.instance()
     if app is not None:
-        app.setFont(make_ui_font(10.8, bold=False, ls=0.35, font_key=_ACTIVE_UI_FONT_KEY, scale_key=_ACTIVE_UI_SCALE_KEY))
+        app.setFont(make_ui_font(10.8, bold=False, ls=0.0, font_key=_ACTIVE_UI_FONT_KEY, scale_key=_ACTIVE_UI_SCALE_KEY))
 
 
 def get_theme(name: str = "snow_blue") -> dict:
@@ -414,21 +464,18 @@ class SegmentedControl(QFrame):
 
     def _update_styles(self):
         t = self._theme
-        fam = resolve_ui_font_family(self._font_key)
-        pt = round(11.0 * ui_font_scale_factor(self._scale_key), 2)
-        base_w = 500 if "Noto" in fam else 400
         for val, btn in self._buttons:
             if val == self._current:
-                btn.setFont(make_ui_font(11.0, bold=True, ls=0.45, font_key=self._font_key, scale_key=self._scale_key))
+                btn.setFont(make_ui_font(11.0, bold=True, ls=0.0, font_key=self._font_key, scale_key=self._scale_key))
                 btn.setStyleSheet(
                     f"QPushButton {{ background-color: {t['card']}; color: {t['text']}; border: 1px solid {t['border']};"
-                    f" border-radius: 7px; padding: 0 12px; font-family: '{fam}'; font-size: {pt}pt; font-weight: 700; }}"
+                    f" border-radius: 7px; padding: 0 12px; }}"
                 )
             else:
-                btn.setFont(make_ui_font(10.8, bold=False, ls=0.4, font_key=self._font_key, scale_key=self._scale_key))
+                btn.setFont(make_ui_font(10.8, bold=False, ls=0.0, font_key=self._font_key, scale_key=self._scale_key))
                 btn.setStyleSheet(
                     f"QPushButton {{ background: transparent; color: {t['text_muted']}; border: none;"
-                    f" border-radius: 7px; padding: 0 12px; font-family: '{fam}'; font-size: {pt}pt; font-weight: {base_w}; }}"
+                    f" border-radius: 7px; padding: 0 12px; }}"
                     f"QPushButton:hover {{ color: {t['text']}; }}"
                 )
 
@@ -577,11 +624,8 @@ class CheckChip(QFrame):
 
     def _refresh_visual(self):
         t = self._theme
-        fam = resolve_ui_font_family(self._font_key)
-        pt = round(11.2 * ui_font_scale_factor(self._scale_key), 2)
-        base_w = 500 if "Noto" in fam else 400
         self._lbl.setFont(
-            make_ui_font(11.2, bold=self._checked, ls=0.45, font_key=self._font_key, scale_key=self._scale_key)
+            make_ui_font(11.0, bold=self._checked, ls=0.0, font_key=self._font_key, scale_key=self._scale_key)
         )
         if self._checked:
             self.setStyleSheet(
@@ -591,9 +635,7 @@ class CheckChip(QFrame):
             self._dot.setStyleSheet(
                 f"QLabel {{ background-color: {t['accent']}; color: #FFFFFF; border: none; border-radius: 9px; }}"
             )
-            self._lbl.setStyleSheet(
-                f"color: {t['text']}; font-family: '{fam}'; font-size: {pt}pt; font-weight: 700; background: transparent;"
-            )
+            self._lbl.setStyleSheet(f"color: {t['text']}; background: transparent;")
         else:
             self.setStyleSheet(
                 f"QFrame#CheckChip {{ background-color: {t['bg']}; border: 1px solid {t['border']}; border-radius: 11px; }}"
@@ -603,19 +645,19 @@ class CheckChip(QFrame):
             self._dot.setStyleSheet(
                 f"QLabel {{ background-color: {t['card']}; border: 1.3px solid {t['switch_off']}; border-radius: 9px; }}"
             )
-            self._lbl.setStyleSheet(
-                f"color: {t['text_muted']}; font-family: '{fam}'; font-size: {pt}pt; font-weight: {base_w}; background: transparent;"
-            )
+            self._lbl.setStyleSheet(f"color: {t['text_muted']}; background: transparent;")
         if self._sub_lbl is not None:
-            sub_pt = round(9.6 * ui_font_scale_factor(self._scale_key), 2)
-            self._sub_lbl.setFont(QFont("Segoe UI", sub_pt, QFont.Weight.Normal))
-            self._sub_lbl.setStyleSheet(f"color: {t['text_muted']}; font-size: {sub_pt}pt; background: transparent;")
+            self._sub_lbl.setFont(
+                make_ui_font(9.6, bold=False, ls=0.0, font_key=self._font_key, scale_key=self._scale_key)
+            )
+            self._sub_lbl.setStyleSheet(f"color: {t['text_muted']}; background: transparent;")
         if self._badge is not None:
-            bd_pt = round(9.4 * ui_font_scale_factor(self._scale_key), 2)
-            self._badge.setFont(make_ui_font(9.4, bold=True, ls=0.25, font_key=self._font_key, scale_key=self._scale_key))
+            self._badge.setFont(
+                make_ui_font(9.4, bold=True, ls=0.0, font_key=self._font_key, scale_key=self._scale_key)
+            )
             self._badge.setStyleSheet(
                 f"QLabel {{ background-color: {t['warn_soft']}; color: {t['warn_text']};"
-                f" border-radius: 5px; padding: 2px 7px; font-size: {bd_pt}pt; font-weight: 700; }}"
+                f" border-radius: 5px; padding: 2px 7px; }}"
             )
 
     def mouseReleaseEvent(self, event):
@@ -629,10 +671,6 @@ class CheckChip(QFrame):
 
 
 def build_menu_qss(theme: dict, font_key: str | None = None, scale_key: str | None = None) -> str:
-    fk = _ACTIVE_UI_FONT_KEY if not font_key else normalize_ui_font_key(font_key)
-    sk = _ACTIVE_UI_SCALE_KEY if not scale_key else normalize_ui_font_scale(scale_key)
-    fam = resolve_ui_font_family(fk)
-    pt = round(10.5 * ui_font_scale_factor(sk), 2)
     return f"""
     QMenu {{
         background-color: {theme['card']};
@@ -640,8 +678,6 @@ def build_menu_qss(theme: dict, font_key: str | None = None, scale_key: str | No
         border: 1px solid {theme['border']};
         border-radius: 10px;
         padding: 5px;
-        font-family: "{fam}", "Microsoft YaHei UI";
-        font-size: {pt}pt;
     }}
     QMenu::item {{
         padding: 7px 24px 7px 14px;
@@ -692,20 +728,8 @@ def _chevron_icon_url(color_hex: str) -> str:
 
 
 def build_dialog_qss(t: dict, font_key: str | None = None, scale_key: str | None = None) -> str:
-    fk = _ACTIVE_UI_FONT_KEY if not font_key else normalize_ui_font_key(font_key)
-    sk = _ACTIVE_UI_SCALE_KEY if not scale_key else normalize_ui_font_scale(scale_key)
-    fam = resolve_ui_font_family(fk)
-    fac = ui_font_scale_factor(sk)
     chev_url = _chevron_icon_url(t["text_muted"])
     chev_rule = f'image: url("{chev_url}"); width: 13px; height: 13px;' if chev_url else "width: 0px; height: 0px;"
-    base_w = 500 if "Noto" in fam else 400
-    pt_body = round(11.0 * fac, 2)
-    pt_title = round(19.5 * fac, 2)
-    pt_group = round(11.8 * fac, 2)
-    pt_muted = round(10.6 * fac, 2)
-    pt_btn = round(10.8 * fac, 2)
-    pt_chip = round(10.2 * fac, 2)
-    pt_val = round(10.6 * fac, 2)
 
     sb_text = t.get("sidebar_text", t["text"])
     sb_muted = t.get("sidebar_muted", t["text_muted"])
@@ -713,14 +737,11 @@ def build_dialog_qss(t: dict, font_key: str | None = None, scale_key: str | None
     sb_hover_bg = t.get("sidebar_hover_bg", t["card_alt"])
     sb_active_text = t.get("sidebar_active_text", t["accent"])
 
-    # 关键修复：绝不对裸 QLabel 一刀切写 font-size，避免压扁自定义铭牌和各级标题！
+    # v7 黄金法则：QSS 绝不写 font-family / font-weight / font-size，完全交由 QFont + FreeType 统一驱动！
     return f"""
     QDialog, QWidget#SettingsRoot, QStackedWidget, QScrollArea, QScrollArea > QWidget > QWidget, QWidget#ScrollPage {{
         background-color: {t['bg']};
         color: {t['text']};
-        font-family: "{fam}", "Microsoft YaHei UI";
-        font-size: {pt_body}pt;
-        font-weight: {base_w};
         border: none;
     }}
     QWidget#Sidebar {{
@@ -748,17 +769,11 @@ def build_dialog_qss(t: dict, font_key: str | None = None, scale_key: str | None
     }}
     QLabel.Muted {{
         color: {t['text_muted']};
-        font-size: {pt_muted}pt;
-        font-weight: {base_w};
     }}
     QLabel.PageTitle {{
-        font-size: {pt_title}pt;
-        font-weight: 700;
         color: {t['text']};
     }}
     QLabel.GroupTitle {{
-        font-size: {pt_group}pt;
-        font-weight: 700;
         color: {t['text_muted']};
         padding-left: 2px;
     }}
@@ -768,9 +783,6 @@ def build_dialog_qss(t: dict, font_key: str | None = None, scale_key: str | None
         border: none;
         border-radius: 7px;
         padding: 3px 8px;
-        font-family: "Segoe UI", "{fam}";
-        font-size: {pt_val}pt;
-        font-weight: 700;
     }}
     QPushButton.NavBtn {{
         text-align: left;
@@ -779,7 +791,6 @@ def build_dialog_qss(t: dict, font_key: str | None = None, scale_key: str | None
         border-radius: 7px;
         background: transparent;
         color: {sb_muted};
-        font-size: {pt_body}pt;
     }}
     QPushButton.NavBtn:hover {{
         background-color: {sb_hover_bg};
@@ -788,7 +799,6 @@ def build_dialog_qss(t: dict, font_key: str | None = None, scale_key: str | None
     QPushButton.NavBtn[active="true"] {{
         background-color: {sb_active_bg};
         color: {sb_active_text};
-        font-weight: 700;
     }}
     QPushButton.PrimaryBtn {{
         background-color: {t['accent']};
@@ -796,9 +806,6 @@ def build_dialog_qss(t: dict, font_key: str | None = None, scale_key: str | None
         border: none;
         border-radius: 9px;
         padding: 8px 18px;
-        font-family: "{fam}", "Microsoft YaHei UI";
-        font-size: {pt_btn}pt;
-        font-weight: 700;
     }}
     QPushButton.PrimaryBtn:hover {{
         background-color: {t['accent_hover']};
@@ -809,9 +816,6 @@ def build_dialog_qss(t: dict, font_key: str | None = None, scale_key: str | None
         border: 1px solid {t['border']};
         border-radius: 9px;
         padding: 7px 14px;
-        font-family: "{fam}", "Microsoft YaHei UI";
-        font-size: {pt_btn}pt;
-        font-weight: {base_w};
     }}
     QPushButton.SoftBtn:hover {{
         border-color: {t['accent']};
@@ -823,9 +827,6 @@ def build_dialog_qss(t: dict, font_key: str | None = None, scale_key: str | None
         border: 1px solid {t['border']};
         border-radius: 8px;
         padding: 5px 12px;
-        font-family: "{fam}", "Microsoft YaHei UI";
-        font-size: {pt_chip}pt;
-        font-weight: {base_w};
     }}
     QPushButton.ChipBtn:hover {{
         border-color: {t['accent']};
@@ -837,9 +838,6 @@ def build_dialog_qss(t: dict, font_key: str | None = None, scale_key: str | None
         border: 1px solid {t['border']};
         border-radius: 9px;
         padding: 7px 12px;
-        font-family: "{fam}", "Microsoft YaHei UI";
-        font-size: {pt_body}pt;
-        font-weight: {base_w};
         selection-background-color: {t['accent']};
     }}
     QLineEdit:focus, QComboBox:focus, QTextEdit:focus, QDateEdit:focus, QTimeEdit:focus, QSpinBox:focus {{
@@ -870,8 +868,6 @@ def build_dialog_qss(t: dict, font_key: str | None = None, scale_key: str | None
         border: 1px solid {t['border']};
         border-radius: 9px;
         padding: 4px;
-        font-family: "{fam}", "Microsoft YaHei UI";
-        font-size: {pt_body}pt;
         selection-background-color: {t['accent_soft']};
         selection-color: {t['text']};
         outline: none;

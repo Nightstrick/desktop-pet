@@ -148,7 +148,7 @@ class PetApp:
         self.notes_window.open_timer_requested.connect(self.open_timer_window)
 
         self.timer_window = TimerWindow(timer_service=self.timer_service)
-        self.quick_menu = PetQuickMenu(asset_manager=self.assets)
+        self.quick_menu = PetQuickMenu(asset_manager=self.assets, pet_window=self.window)
         self.quick_menu.open_chat_window.connect(self.open_chat_window)
         self.quick_menu.open_chat_bar.connect(self.open_chat_dialog)
         self.quick_menu.open_notes.connect(self.open_notes_window)
@@ -162,6 +162,7 @@ class PetApp:
         self.quick_menu.toggle_visible.connect(self.toggle_window)
         self.quick_menu.request_quit.connect(self.quit)
         self.window.context_menu_requested.connect(self._open_quick_menu)
+        self.window.escape_pressed.connect(self.quick_menu.hide)
 
         self._shot_overlay: RegionCaptureOverlay | None = None
         self._pinned_shots: list[PinnedScreenshotWidget] = []
@@ -278,7 +279,7 @@ class PetApp:
     def _apply_visual_settings(self, partial: dict):
         """即时应用外观、字体字号、透明度、主题与置顶/锁定属性。"""
         if "ui_font" in partial or "ui_font_scale" in partial:
-            fk = str(partial.get("ui_font") or self.config.get("ui_font", "noto_sans") or "noto_sans")
+            fk = str(partial.get("ui_font") or self.config.get("ui_font", "wenkai") or "wenkai")
             sk = str(partial.get("ui_font_scale") or self.config.get("ui_font_scale", "normal") or "normal")
             apply_app_typography(fk, sk)
             self.bubble.set_typography(fk, sk)
@@ -948,6 +949,11 @@ class PetApp:
             self._position_confirm_bubble()
         if self.chat_bar.isVisible():
             self._position_chat_bar()
+        if self.quick_menu.isVisible():
+            self.quick_menu.follow_anchor(
+                self.window.character_global_rect(),
+                pet_pos=self.window.pos(),
+            )
 
     def show_bubble(
         self,

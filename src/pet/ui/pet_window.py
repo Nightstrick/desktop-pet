@@ -33,6 +33,7 @@ class PetWindow(QWidget):
     """永远置顶、无边框、透明背景、真实时间轴驱动动画的桌宠主窗口。"""
 
     context_menu_requested = Signal(QPoint)
+    escape_pressed = Signal()
 
     def __init__(self, fps: int = C.DEFAULT_FPS):
         super().__init__()
@@ -367,3 +368,10 @@ class PetWindow(QWidget):
 
         menu.exec(event.globalPos())
         event.accept()
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key.Key_Escape:
+            self.escape_pressed.emit()
+            event.accept()
+            return
+        super().keyPressEvent(event)

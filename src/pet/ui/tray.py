@@ -4,7 +4,7 @@ from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import QMenu, QSystemTrayIcon
 
 from pet.core.logging import log, log_swallowed
-from pet.ui.theme import build_menu_qss, get_theme, normalize_ui_font_key, normalize_ui_font_scale
+from pet.ui.theme import build_menu_qss, get_theme, make_ui_font, normalize_ui_font_key, normalize_ui_font_scale
 
 
 def make_icon(size=64):
@@ -100,9 +100,10 @@ class Tray:
 
         self.menu = menu
         self._theme_name = "snow_blue"
-        self._font_key = "noto_sans"
+        self._font_key = "wenkai"
         self._scale_key = "normal"
         self.set_theme("snow_blue")
+        self.set_typography(self._font_key, self._scale_key)
         self.icon.setContextMenu(menu)
         self.icon.activated.connect(self._on_activated)
 
@@ -110,9 +111,10 @@ class Tray:
         self._theme_name = str(theme_name or "snow_blue")
         self.menu.setStyleSheet(build_menu_qss(get_theme(self._theme_name), font_key=self._font_key, scale_key=self._scale_key))
 
-    def set_typography(self, font_key: str = "noto_sans", scale_key: str = "normal"):
+    def set_typography(self, font_key: str = "wenkai", scale_key: str = "normal"):
         self._font_key = normalize_ui_font_key(font_key)
         self._scale_key = normalize_ui_font_scale(scale_key)
+        self.menu.setFont(make_ui_font(10.5, bold=False, ls=0.0, font_key=self._font_key, scale_key=self._scale_key))
         self.menu.setStyleSheet(build_menu_qss(get_theme(self._theme_name), font_key=self._font_key, scale_key=self._scale_key))
 
     def _on_activated(self, reason):

@@ -115,9 +115,10 @@ class ChatHistoryPopup(QWidget):
         fam = resolve_ui_font_family(self._font_key)
         fac = ui_font_scale_factor(self._scale_key)
         self.lbl_title.setStyleSheet(f"color: {t['text']}; background: transparent;")
+        self.btn_clear.setFont(make_ui_font(9.0, bold=False, ls=0.0, font_key=self._font_key, scale_key=self._scale_key))
         self.btn_clear.setStyleSheet(
             f"QPushButton {{ background: {t['card_alt']}; color: {t['text_muted']}; border: 1px solid {t['border']};"
-            f" border-radius: 6px; padding: 0 8px; font-size: {round(8.8 * fac, 2)}pt; font-family: '{fam}'; }}"
+            f" border-radius: 6px; padding: 0 8px; }}"
             f"QPushButton:hover {{ color: {t['danger']}; border-color: {t['danger']}; }}"
         )
         self.btn_close.setIcon(make_icon("close", t["text_muted"], 12))
@@ -129,12 +130,14 @@ class ChatHistoryPopup(QWidget):
             f"QTextBrowser {{ background-color: {t['bg']}; color: {t['text']}; border: 1px solid {t['border']};"
             f" border-radius: 8px; padding: 6px; }}"
         )
+        chip_font = make_ui_font(9.8, bold=False, ls=0.0, font_key=self._font_key, scale_key=self._scale_key)
         chip_qss = (
             f"QPushButton {{ background: {t['card_alt']}; color: {t['text']}; border: 1px solid {t['border']};"
-            f" border-radius: 6px; font-family: '{fam}'; font-size: {round(9.8 * fac, 2)}pt; padding: 2px 8px; }}"
+            f" border-radius: 6px; padding: 2px 8px; }}"
             f"QPushButton:hover {{ border-color: {t['accent']}; color: {t['accent']}; }}"
         )
         for btn in self._chip_buttons:
+            btn.setFont(chip_font)
             btn.setStyleSheet(chip_qss)
         self.update()
 
